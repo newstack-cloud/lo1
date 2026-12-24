@@ -32,7 +32,7 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
 }
 
 function makePlugin(overrides: Partial<Plugin> = {}): Plugin {
-  return { name: "celerity", ...overrides };
+  return { name: "custom", ...overrides };
 }
 
 function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
@@ -158,7 +158,7 @@ describe("startWorkspace", () => {
   });
 
   it("should load plugins from config declarations", async () => {
-    const config = makeConfig({ plugins: { celerity: "@lo1/plugin-celerity" } });
+    const config = makeConfig({ plugins: { custom: "@acme/lo1-plugin-custom" } });
     const deps = makeDeps({
       loadConfig: mock(() => Promise.resolve(config)),
     });
@@ -166,14 +166,14 @@ describe("startWorkspace", () => {
     await startWorkspace({}, deps);
 
     const [declarations] = (deps.loadPlugins as ReturnType<typeof mock>).mock.calls[0];
-    expect(declarations).toEqual({ celerity: "@lo1/plugin-celerity" });
+    expect(declarations).toEqual({ custom: "@acme/lo1-plugin-custom" });
   });
 
   it("should throw on undeclared plugin type", async () => {
     const config = makeConfig({
       services: {
         api: {
-          type: "celerity",
+          type: "custom",
           path: "./api",
           mode: "dev",
           dependsOn: [],
@@ -192,9 +192,9 @@ describe("startWorkspace", () => {
   it("should call contributeCompose on each plugin", async () => {
     const config = makeConfig({
       services: {
-        api: { type: "celerity", path: "./api", mode: "dev", dependsOn: [], command: "run", initTask: false },
+        api: { type: "custom", path: "./api", mode: "dev", dependsOn: [], command: "run", initTask: false },
       },
-      plugins: { celerity: "@lo1/plugin-celerity" },
+      plugins: { custom: "@acme/lo1-plugin-custom" },
     });
     const contributeCompose = mock(async () => ({
       services: {},
@@ -203,7 +203,7 @@ describe("startWorkspace", () => {
     const plugin = makePlugin({ contributeCompose });
     const deps = makeDeps({
       loadConfig: mock(() => Promise.resolve(config)),
-      loadPlugins: mock(() => Promise.resolve(new Map([["celerity", plugin]]))),
+      loadPlugins: mock(() => Promise.resolve(new Map([["custom", plugin]]))),
       buildDag: mock(() => ({
         layers: [["api"]],
         order: ["api"],

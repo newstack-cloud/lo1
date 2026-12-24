@@ -28,11 +28,11 @@
     "build": "bun run --filter '*' build",
     "test": "bun run --filter '*' test",
     "test:coverage": "bun scripts/check-coverage.ts",
-    "lint": "eslint packages/ plugins/",
-    "lint:fix": "eslint packages/ plugins/ --fix",
-    "lint:report": "eslint packages/ plugins/ -f json -o eslint-report.json || true",
-    "format": "prettier --write \"packages/*/src/**/*.ts\" \"plugins/*/src/**/*.ts\"",
-    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"plugins/*/src/**/*.ts\"",
+    "lint": "eslint --no-error-on-unmatched-pattern packages/ plugins/",
+    "lint:fix": "eslint --no-error-on-unmatched-pattern packages/ plugins/ --fix",
+    "lint:report": "eslint --no-error-on-unmatched-pattern packages/ plugins/ -f json -o eslint-report.json || true",
+    "format": "prettier --no-error-on-unmatched-pattern --write \"packages/*/src/**/*.ts\" \"plugins/*/src/**/*.ts\"",
+    "format:check": "prettier --no-error-on-unmatched-pattern --check \"packages/*/src/**/*.ts\" \"plugins/*/src/**/*.ts\"",
     "typecheck": "bun run --filter '*' typecheck",
     "clean": "bun run --filter '*' clean"
   }

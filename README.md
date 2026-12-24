@@ -23,7 +23,12 @@ https://github.com/user-attachments/assets/18325dca-ee9c-4f96-ae31-9b5c759e6f2b
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | [`@lo1/cli`](./packages/cli)                 | The `lo1` command: `init`, `up`, `down`, `restart`, `status`, `logs`, `doctor`, `hosts` and `tls-setup`                    |
 | [`@lo1/sdk`](./packages/sdk)                 | Plugin SDK: types, config schemas and utilities for plugin authors, and the JSON Schema for `lo1.yaml`                     |
-| [`@lo1/plugin-celerity`](./plugins/celerity) | Celerity plugin: a placeholder for now, which loads but doesn't yet contribute compose services, provisioning or seed data |
+
+## Plugins
+
+The core runs services, infrastructure and the proxy. Plugins add service types that bring their own infrastructure, seed data and containers.
+
+NewStack is building two plugins, neither released yet: one emulates AWS services on your machine, and one runs Postgres migrations and loads seed data. You can also write your own with [`@lo1/sdk`](./packages/sdk). See [plugins](https://lo1.dev/docs/plugins).
 
 ## Prerequisites
 

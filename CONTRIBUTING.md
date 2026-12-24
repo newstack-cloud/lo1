@@ -99,7 +99,7 @@ Format: `type(scope): description`
 
 **Types**: `feat`, `fix`, `build`, `revert`, `wip`, `chore`, `ci`, `docs`, `style`, `refactor`, `perf`, `test`, `instr`, `deps`
 
-**Scopes**: `cli`, `sdk`, `plugin-celerity`, `ci`, `repo`, `deps`
+**Scopes**: `cli`, `sdk`, `ci`, `repo`, `deps`
 
 Examples:
 

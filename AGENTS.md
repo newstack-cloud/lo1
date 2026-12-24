@@ -2,9 +2,8 @@
 
 lo1 runs a multi-service system locally: it orchestrates services, shared infrastructure in
 docker compose, and a Caddy reverse proxy with local domains and TLS, configured by `lo1.yaml`
-and extended by runtime plugins. A Bun monorepo publishing `@lo1/cli`, `@lo1/sdk` and
-`@lo1/plugin-celerity` to npm. No package depends on another NewStack repo today; the planned
-Celerity plugin will follow Celerity's blueprint format and runtime images.
+and extended by runtime plugins. A Bun monorepo publishing `@lo1/cli` and `@lo1/sdk` to npm. No
+package depends on another NewStack repo.
 
 ## Workspace
 
@@ -19,7 +18,7 @@ this file and the repo's own docs cover what a contribution needs.
 |---|---|
 | `packages/cli` | The `lo1` command: config, dependency graph, compose and process runners, proxy, hosts file, TLS, `doctor` |
 | `packages/sdk` | Plugin SDK: types, Zod config schemas, and the generated JSON Schema in `schemas/` |
-| `plugins/celerity` | A placeholder for the Celerity plugin: no lifecycle methods yet |
+| `plugins/` | Home for first-party plugins, one package each; empty until the planned AWS and Postgres plugins. A new one also needs adding to the release-please config and manifest, the package loops in `release-please.yml`, `dependabot.yml` and the commit scopes |
 | `examples/shop` | An example workspace; separate Node projects with their own `npm test`, outside `bun test`, though `packages/cli/tests/config/examples.test.ts` validates each example's `lo1.yaml` |
 
 ## Checks
@@ -81,8 +80,8 @@ Running the built CLI acts on the host, not just the repo:
 ## Conventions
 
 - Commits: conventional, with the types and scopes in `commitlint.config.js` (`cli`, `sdk`,
-  `plugin-celerity`, `ci`, `repo`, `deps`).
-- Releases: release-please with linked versions across the three packages; merging a release
+  `ci`, `repo`, `deps`).
+- Releases: release-please with linked versions across the two packages; merging a release
   pull request publishes them to npm through trusted publishing. Don't edit `CHANGELOG.md`
   files, versions or `.release-please-manifest.json` by hand.
 - Prettier (100 columns, double quotes, trailing commas) and ESLint (`_` prefix for unused

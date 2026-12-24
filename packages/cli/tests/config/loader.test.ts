@@ -41,7 +41,7 @@ describe("loadWorkspaceConfig", () => {
     const config = {
       version: "1",
       name: "full-workspace",
-      plugins: { celerity: "@lo1/plugin-celerity" },
+      plugins: { custom: "@acme/lo1-plugin-custom" },
       repositories: {
         api: {
           url: "git@github.com:org/api.git",

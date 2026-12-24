@@ -17,12 +17,11 @@
     {
       "type": "linked-versions",
       "groupName": "lo1",
-      "components": ["cli", "sdk", "plugin-celerity"]
+      "components": ["cli", "sdk"]
     }
   ],
   "packages": {
     "packages/cli": { "component": "cli", "release-type": "node" },
-    "packages/sdk": { "component": "sdk", "release-type": "node" },
-    "plugins/celerity": { "component": "plugin-celerity", "release-type": "node" }
+    "packages/sdk": { "component": "sdk", "release-type": "node" }
   }
 }
