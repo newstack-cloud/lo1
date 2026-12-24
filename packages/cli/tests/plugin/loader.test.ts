@@ -65,32 +65,32 @@ describe("loadPlugin", () => {
     expect(result).toBe(plugin);
   });
 
-  it("should throw PluginError on import failure", () => {
+  it("should throw PluginError on import failure", async () => {
     const importFn = mock<ImportFn>(() => Promise.reject(new Error("module not found")));
 
-    expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(PluginError);
-    expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(/Failed to import/);
+    await expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(PluginError);
+    await expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(/Failed to import/);
   });
 
-  it("should throw PluginError when no default export", () => {
+  it("should throw PluginError when no default export", async () => {
     const importFn = mock<ImportFn>(() => Promise.resolve({ default: undefined }));
 
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/no default export/);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/no default export/);
   });
 
-  it("should throw PluginError when default export is not a function", () => {
+  it("should throw PluginError when default export is not a function", async () => {
     const importFn = mock<ImportFn>(() => Promise.resolve({ default: "not-a-function" }));
 
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/not a function/);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/not a function/);
   });
 
-  it("should throw PluginError when factory returns no name", () => {
+  it("should throw PluginError when factory returns no name", async () => {
     const importFn = makeImportFn(() => ({ name: "" }));
 
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
-    expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/no name/);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
+    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/no name/);
   });
 });
 
@@ -112,13 +112,13 @@ describe("loadPlugins", () => {
     expect(result.get("beta")!.name).toBe("beta");
   });
 
-  it("should throw PluginError on name mismatch", () => {
+  it("should throw PluginError on name mismatch", async () => {
     const importFn = makeImportFn(() => makePlugin("wrong-name"));
 
-    expect(
+    await expect(
       loadPlugins({ expected: "@lo1/plugin" }, context, importFn),
     ).rejects.toThrow(PluginError);
-    expect(
+    await expect(
       loadPlugins({ expected: "@lo1/plugin" }, context, importFn),
     ).rejects.toThrow(/returned name "wrong-name" but was declared as "expected"/);
   });

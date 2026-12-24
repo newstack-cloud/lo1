@@ -132,8 +132,8 @@ describe("trustCaddyCa", () => {
       exec: mock(() => Promise.reject(new Error("container not running"))),
     });
 
-    expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(TlsError);
-    expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(
+    await expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(TlsError);
+    await expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(
       /extract Caddy CA/,
     );
   });
@@ -148,8 +148,8 @@ describe("trustCaddyCa", () => {
       }),
     });
 
-    expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(TlsError);
-    expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(
+    await expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(TlsError);
+    await expect(trustCaddyCa("lo1-proxy", "/workspace", deps)).rejects.toThrow(
       /host trust store/,
     );
   });
@@ -249,7 +249,7 @@ describe("trustCaddyCa", () => {
         }),
       });
 
-      expect(trustCaddyCa("lo1-shop-proxy", "/workspace", deps)).rejects.toThrow(
+      await expect(trustCaddyCa("lo1-shop-proxy", "/workspace", deps)).rejects.toThrow(
         /browser certificate stores/,
       );
     });

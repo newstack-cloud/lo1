@@ -113,8 +113,8 @@ describe("composeUp", () => {
   it("should throw ComposeExecError on non-zero exit", async () => {
     const spawnMock = mock<ComposeSpawnFn>(() => createMockChild(1));
 
-    expect(composeUp(defaultOptions, spawnMock)).rejects.toThrow(ComposeExecError);
-    expect(composeUp(defaultOptions, spawnMock)).rejects.toThrow(/exit code 1/);
+    await expect(composeUp(defaultOptions, spawnMock)).rejects.toThrow(ComposeExecError);
+    await expect(composeUp(defaultOptions, spawnMock)).rejects.toThrow(/exit code 1/);
   });
 
   it("should kill child on abort signal", async () => {
@@ -127,7 +127,7 @@ describe("composeUp", () => {
     ac.abort();
     child.emit("close", null);
 
-    expect(promise).rejects.toThrow(/aborted/);
+    await expect(promise).rejects.toThrow(/aborted/);
     expect(child.kill).toHaveBeenCalled();
   });
 
@@ -162,11 +162,11 @@ describe("composeDown", () => {
     expect(args).toContain("down");
   });
 
-  it("should throw ComposeExecError on failure", () => {
+  it("should throw ComposeExecError on failure", async () => {
     execMock.mockImplementation(() => Promise.reject(new Error("compose failed")));
 
-    expect(composeDown(defaultOptions, execMock)).rejects.toThrow(ComposeExecError);
-    expect(composeDown(defaultOptions, execMock)).rejects.toThrow(/docker compose down failed/);
+    await expect(composeDown(defaultOptions, execMock)).rejects.toThrow(ComposeExecError);
+    await expect(composeDown(defaultOptions, execMock)).rejects.toThrow(/docker compose down failed/);
   });
 });
 
@@ -306,10 +306,10 @@ describe("composePs", () => {
     expect(opts?.cwd).toBe("/workspace");
   });
 
-  it("should throw ComposeExecError on failure", () => {
+  it("should throw ComposeExecError on failure", async () => {
     execMock.mockImplementation(() => Promise.reject(new Error("compose failed")));
 
-    expect(composePs(defaultOptions, execMock)).rejects.toThrow(ComposeExecError);
+    await expect(composePs(defaultOptions, execMock)).rejects.toThrow(ComposeExecError);
   });
 });
 
@@ -359,7 +359,7 @@ describe("composeWait", () => {
       }),
     );
 
-    expect(
+    await expect(
       composeWait(
         { ...defaultOptions, services: ["migrator"], pollInterval: 10 },
         waitExec,
@@ -376,7 +376,7 @@ describe("composeWait", () => {
       }),
     );
 
-    expect(
+    await expect(
       composeWait(
         { ...defaultOptions, services: ["db"], pollInterval: 10 },
         waitExec,
@@ -411,7 +411,7 @@ describe("composeWait", () => {
       Promise.resolve({ stdout: "", stderr: "" }),
     );
 
-    expect(
+    await expect(
       composeWait(
         { ...defaultOptions, services: ["db"], pollInterval: 10, timeout: 50 },
         waitExec,
@@ -439,7 +439,7 @@ describe("composeWait", () => {
       Promise.resolve({ stdout: "", stderr: "" }),
     );
 
-    expect(
+    await expect(
       composeWait(
         { ...defaultOptions, services: ["db"], signal: ac.signal, pollInterval: 10 },
         waitExec,
@@ -502,7 +502,7 @@ describe("composeWait", () => {
       }),
     );
 
-    expect(
+    await expect(
       composeWait(
         {
           ...defaultOptions,
@@ -525,7 +525,7 @@ describe("composeWait", () => {
       }),
     );
 
-    expect(
+    await expect(
       composeWait(
         {
           ...defaultOptions,

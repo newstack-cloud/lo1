@@ -105,7 +105,7 @@ describe("loadWorkspaceConfig", () => {
     const configPath = join(TEST_DIR, "nonexistent.yaml");
 
     // Act & Assert
-    expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
+    await expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
   });
 
   it("should throw ConfigError for invalid YAML", async () => {
@@ -114,7 +114,7 @@ describe("loadWorkspaceConfig", () => {
     await writeFile(configPath, "{{invalid: yaml: [}}");
 
     // Act & Assert
-    expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
+    await expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
   });
 
   it("should throw ConfigError for schema validation failure", async () => {
@@ -128,7 +128,7 @@ describe("loadWorkspaceConfig", () => {
     await writeFile(configPath, toYaml(config));
 
     // Act & Assert
-    expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
+    await expect(loadWorkspaceConfig(configPath)).rejects.toThrow(ConfigError);
   });
 
   it("should include field path in validation error message", async () => {
