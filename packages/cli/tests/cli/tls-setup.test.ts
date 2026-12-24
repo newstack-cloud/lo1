@@ -26,8 +26,8 @@ describe("runTlsSetup", () => {
       readState: mock(() => Promise.resolve(null)),
     });
 
-    expect(runTlsSetup("/workspace", deps)).rejects.toThrow(TlsError);
-    expect(runTlsSetup("/workspace", deps)).rejects.toThrow(/No running workspace/);
+    await expect(runTlsSetup("/workspace", deps)).rejects.toThrow(TlsError);
+    await expect(runTlsSetup("/workspace", deps)).rejects.toThrow(/No running workspace/);
   });
 
   it("should derive container name from project name in state", async () => {
@@ -64,8 +64,8 @@ describe("runTlsSetup", () => {
       trustCaddyCa: mock(() => Promise.reject(new TlsError("container not running"))),
     });
 
-    expect(runTlsSetup("/workspace", deps)).rejects.toThrow(TlsError);
-    expect(runTlsSetup("/workspace", deps)).rejects.toThrow(/container not running/);
+    await expect(runTlsSetup("/workspace", deps)).rejects.toThrow(TlsError);
+    await expect(runTlsSetup("/workspace", deps)).rejects.toThrow(/container not running/);
   });
 
   it("should read state from the provided workspace dir", async () => {

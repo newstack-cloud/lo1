@@ -533,7 +533,7 @@ describe("startService", () => {
     const deps = makeDeps();
     const options = makeOptions({ serviceConfig: config.services.api, config });
 
-    expect(startService(options, deps)).rejects.toThrow(ServiceStartError);
+    await expect(startService(options, deps)).rejects.toThrow(ServiceStartError);
   });
 
   it("should build service env with correct arguments", async () => {
@@ -583,7 +583,7 @@ describe("startService", () => {
     });
     const options = makeOptions({ serviceConfig: config.services.api, config });
 
-    expect(startService(options, deps)).rejects.toThrow(ReadinessProbeError);
+    await expect(startService(options, deps)).rejects.toThrow(ReadinessProbeError);
     expect(stopMock).toHaveBeenCalledTimes(1);
   });
 

@@ -211,12 +211,12 @@ describe("startContainer", () => {
     expect(await handle.waitForExit()).toBeNull();
   });
 
-  it("should throw ContainerRunnerError on docker run failure", () => {
+  it("should throw ContainerRunnerError on docker run failure", async () => {
     const execFn = mock<ExecFn>(() => Promise.reject(new Error("docker failed")));
     const logSpawn = makeLogSpawnFn();
 
-    expect(startContainer(defaultOptions, execFn, logSpawn)).rejects.toThrow(ContainerRunnerError);
-    expect(startContainer(defaultOptions, execFn, logSpawn)).rejects.toThrow(
+    await expect(startContainer(defaultOptions, execFn, logSpawn)).rejects.toThrow(ContainerRunnerError);
+    await expect(startContainer(defaultOptions, execFn, logSpawn)).rejects.toThrow(
       /Failed to start container/,
     );
   });

@@ -185,8 +185,8 @@ describe("startWorkspace", () => {
       loadConfig: mock(() => Promise.resolve(config)),
     });
 
-    expect(startWorkspace({}, deps)).rejects.toThrow(OrchestratorError);
-    expect(startWorkspace({}, deps)).rejects.toThrow("no matching plugin");
+    await expect(startWorkspace({}, deps)).rejects.toThrow(OrchestratorError);
+    await expect(startWorkspace({}, deps)).rejects.toThrow("no matching plugin");
   });
 
   it("should call contributeCompose on each plugin", async () => {
@@ -634,7 +634,7 @@ describe("startWorkspace", () => {
     controller.abort();
     const deps = makeDeps();
 
-    expect(
+    await expect(
       startWorkspace({ signal: controller.signal }, deps),
     ).rejects.toThrow(OrchestratorError);
 
@@ -656,7 +656,7 @@ describe("startWorkspace", () => {
       }),
     });
 
-    expect(
+    await expect(
       startWorkspace({ signal: controller.signal }, deps),
     ).rejects.toThrow(OrchestratorError);
 
@@ -708,7 +708,7 @@ describe("startWorkspace", () => {
       }),
     });
 
-    expect(startWorkspace({}, deps)).rejects.toThrow("svcB failed");
+    await expect(startWorkspace({}, deps)).rejects.toThrow("svcB failed");
     expect(stopMock).toHaveBeenCalledTimes(1);
   });
 });
