@@ -12,29 +12,38 @@ bun add @lo1/sdk
 
 ### Plugin authoring
 
+This plugin runs each of its services in a Node.js container, with the service's directory mounted:
+
 ```typescript
 import type { PluginFactory } from "@lo1/sdk";
 
-const createPlugin: PluginFactory = (context) => {
-  return {
-    name: "my-plugin",
+const createPlugin: PluginFactory = () => ({
+  name: "worker",
 
-    async contributeCompose(input) {
-      // Return Docker Compose service definitions for shared infrastructure
-    },
-
-    async provisionInfra(input) {
-      // Create infrastructure resources (tables, buckets, schemas)
-    },
-
-    async seedData(input) {
-      // Apply seed data to provisioned infrastructure
-    },
-  };
-};
+  async configureContainer(input) {
+    return {
+      image: "node:24-alpine",
+      cmd: ["node", "server.js"],
+      envVars: {},
+      binds: [`${input.servicePath}:/app`],
+      workingDir: "/app",
+    };
+  },
+});
 
 export default createPlugin;
 ```
+
+`name` must match the plugin's key under `plugins` in `lo1.yaml`, and the `type` of the services it runs. `configureContainer` is what lets lo1 run those services: without it, a service only starts in `container` mode, with its own `containerImage` or `compose` file.
+
+The other methods are optional:
+
+| Method              | Description                                                                |
+| ------------------- | -------------------------------------------------------------------------- |
+| `contributeCompose` | Returns Compose services for the infrastructure the plugin's services need |
+| `provisionInfra`    | Creates resources, such as tables and buckets, once infrastructure is healthy |
+| `seedData`          | Loads seed data, after provisioning                                        |
+| `watchForChanges`   | Yields a signal whenever a service should restart                          |
 
 ### Configuration validation
 
