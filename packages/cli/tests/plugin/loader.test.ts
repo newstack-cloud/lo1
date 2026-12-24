@@ -38,7 +38,7 @@ describe("resolveSpecifier", () => {
   });
 
   it("should pass npm package specifiers through unchanged", () => {
-    expect(resolveSpecifier("@lo1/plugin-celerity", "/workspace")).toBe("@lo1/plugin-celerity");
+    expect(resolveSpecifier("@acme/lo1-plugin-custom", "/workspace")).toBe("@acme/lo1-plugin-custom");
   });
 
   it("should resolve absolute paths unchanged", () => {

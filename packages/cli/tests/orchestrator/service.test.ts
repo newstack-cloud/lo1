@@ -129,9 +129,9 @@ describe("startService", () => {
 
   it("should use ContainerRunner when plugin has configureContainer", async () => {
     const plugin: Plugin = {
-      name: "celerity",
+      name: "custom",
       configureContainer: mock(async (_input) => ({
-        image: "celerity:latest",
+        image: "custom:latest",
         cmd: ["run"],
         envVars: {},
         binds: [],
@@ -152,9 +152,9 @@ describe("startService", () => {
 
   it("should publish a plugin container's port where the registry advertises it", async () => {
     const plugin: Plugin = {
-      name: "celerity",
+      name: "custom",
       configureContainer: mock(async (_input) => ({
-        image: "celerity:latest",
+        image: "custom:latest",
         cmd: ["run"],
         envVars: {},
         binds: [],
@@ -171,9 +171,9 @@ describe("startService", () => {
 
   it("should wait for a plugin-container init task to exit, and fail on a non-zero code", async () => {
     const plugin: Plugin = {
-      name: "celerity",
+      name: "custom",
       configureContainer: mock(async () => ({
-        image: "celerity:latest",
+        image: "custom:latest",
         cmd: ["migrate"],
         envVars: {},
         binds: [],
@@ -210,9 +210,9 @@ describe("startService", () => {
 
   it("should remove a failed init task's container before reporting the failure", async () => {
     const plugin: Plugin = {
-      name: "celerity",
+      name: "custom",
       configureContainer: mock(async () => ({
-        image: "celerity:latest",
+        image: "custom:latest",
         cmd: ["migrate"],
         envVars: {},
         binds: [],
@@ -248,7 +248,7 @@ describe("startService", () => {
       workingDir: "/app",
     }));
 
-    const plugin: Plugin = { name: "celerity", configureContainer: configureFn };
+    const plugin: Plugin = { name: "custom", configureContainer: configureFn };
     const deps = makeDeps();
     const options = makeOptions({ plugin });
 
@@ -509,7 +509,7 @@ describe("startService", () => {
 
   it("should pass 'container' consumer mode for plugin container runner", async () => {
     const plugin: Plugin = {
-      name: "celerity",
+      name: "custom",
       configureContainer: mock(async () => ({
         image: "test:latest",
         cmd: [],

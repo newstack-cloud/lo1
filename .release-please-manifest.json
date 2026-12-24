@@ -1,5 +1,4 @@
 {
   "packages/cli": "0.5.1",
-  "packages/sdk": "0.5.1",
-  "plugins/celerity": "0.5.1"
+  "packages/sdk": "0.5.1"
 }

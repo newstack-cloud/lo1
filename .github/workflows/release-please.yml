@@ -53,14 +53,14 @@ jobs:
 
       - name: Copy LICENSE into packages
         run: |
-          for pkg in packages/sdk packages/cli plugins/celerity; do
+          for pkg in packages/sdk packages/cli; do
             cp LICENSE "$pkg/LICENSE"
           done
 
       - name: Resolve workspace dependencies
         run: |
           SDK_VERSION=$(jq -r .version packages/sdk/package.json)
-          for pkg in packages/cli plugins/celerity; do
+          for pkg in packages/cli; do
             tmp=$(mktemp)
             jq --arg v "$SDK_VERSION" \
               '.dependencies["@lo1/sdk"] = $v' \
@@ -74,7 +74,7 @@ jobs:
       # failed release can be finished with a publish-only run.
       - name: Publish packages
         run: |
-          for pkg in packages/sdk packages/cli plugins/celerity; do
+          for pkg in packages/sdk packages/cli; do
             name=$(jq -r .name "$pkg/package.json")
             version=$(jq -r .version "$pkg/package.json")
             if npm view "$name@$version" version >/dev/null 2>&1; then

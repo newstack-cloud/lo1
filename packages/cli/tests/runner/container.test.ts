@@ -14,7 +14,7 @@ const defaultOptions: ContainerRunnerOptions = {
   workspaceName: "my-platform",
   serviceName: "users-api",
   containerConfig: {
-    image: "celerity-runtime:dev",
+    image: "custom-runtime:dev",
     cmd: ["dev"],
     envVars: { APP_ENV: "local" },
     binds: ["/host/app:/opt/app"],
@@ -67,7 +67,7 @@ describe("startContainer", () => {
     const [cmd, args] = execFn.mock.calls[0];
     expect(cmd).toBe("docker");
     expect(args).toContain("run");
-    expect(args).toContain("celerity-runtime:dev");
+    expect(args).toContain("custom-runtime:dev");
     expect(args[args.length - 1]).toBe("dev");
   });
 

@@ -40,7 +40,7 @@ describe("workspaceSchema", () => {
     const config = {
       version: "1",
       name: "my-project",
-      plugins: { celerity: "@lo1/plugin-celerity" },
+      plugins: { custom: "@acme/lo1-plugin-custom" },
       repositories: {
         api: { url: "git@github.com:org/api.git", path: "./services/api" },
       },

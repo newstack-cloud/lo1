@@ -14,14 +14,14 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
     name: "my-platform",
     services: {
       "users-api": {
-        type: "celerity",
+        type: "custom",
         path: "./services/users-api",
         port: 8080,
         mode: "dev",
         dependsOn: [],
       },
       "orders-api": {
-        type: "celerity",
+        type: "custom",
         path: "./services/orders-api",
         port: 8081,
         mode: "container",
@@ -274,7 +274,7 @@ describe("buildServiceEnv", () => {
     const config = makeConfig({
       services: {
         "users-api": {
-          type: "celerity",
+          type: "custom",
           path: "./services/users-api",
           port: 8080,
           mode: "dev",

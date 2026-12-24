@@ -24,7 +24,7 @@ const config: WorkspaceConfig = {
   services: {
     api: service({ port: 3000, hooks: { preStop: "./drain.sh" } }),
     seed: service({ initTask: true }),
-    orders: service({ type: "celerity", mode: "container" }),
+    orders: service({ type: "custom", mode: "container" }),
     off: service({ mode: "skip" }),
   },
 };
@@ -84,7 +84,7 @@ describe("restartService", () => {
       ...config,
       services: {
         ...config.services,
-        orders: service({ type: "celerity", mode: "container", hooks: { preStop: "./drain.sh" } }),
+        orders: service({ type: "custom", mode: "container", hooks: { preStop: "./drain.sh" } }),
       },
     };
     const { ctx, events } = makeContext({
@@ -166,27 +166,27 @@ function signalChannel() {
 describe("watchPluginServices", () => {
   it("should restart a service when its plugin signals a change and keep the new handle", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
-    const { ctx, events } = makeContext({ plugins: new Map([["celerity", plugin]]) });
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const { ctx, events } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const handles = [makeHandle("orders", { type: "container" })];
 
     const watcher = watchPluginServices(handles, ctx);
-    channel.send({ reason: "blueprint changed" });
+    channel.send({ reason: "source changed" });
     await new Promise((r) => setTimeout(r, 20));
     await watcher.stop();
 
-    expect(events).toContainEqual({ kind: "phase", phase: "Restarting orders: blueprint changed" });
+    expect(events).toContainEqual({ kind: "phase", phase: "Restarting orders: source changed" });
     expect(handles[0].pid).toBe(2);
   });
 
   it("should report a failed restart and keep watching", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
     const startService = mock()
       .mockImplementationOnce(() => Promise.reject(new Error("boom")))
       .mockImplementation((opts) => Promise.resolve(makeHandle(opts.serviceName, { pid: 3 })));
     const { ctx, events } = makeContext({
-      plugins: new Map([["celerity", plugin]]),
+      plugins: new Map([["custom", plugin]]),
       deps: { startService, executeHook: mock((n) => Promise.resolve({ exitCode: 0, hookName: n })) },
     });
     const handles = [makeHandle("orders", { type: "container" })];
@@ -204,14 +204,14 @@ describe("watchPluginServices", () => {
 
   it("should let a restart under way finish before stop() resolves", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
     let finishStart: () => void = () => {};
     const startService = mock(
       (opts: { serviceName: string }) =>
         new Promise<ServiceHandle>((r) => (finishStart = () => r(makeHandle(opts.serviceName, { pid: 4 })))),
     );
     const { ctx } = makeContext({
-      plugins: new Map([["celerity", plugin]]),
+      plugins: new Map([["custom", plugin]]),
       deps: { startService, executeHook: mock((n) => Promise.resolve({ exitCode: 0, hookName: n })) },
     });
     const handles = [makeHandle("orders", { type: "container" })];
@@ -228,8 +228,8 @@ describe("watchPluginServices", () => {
 
   it("should run each restart exclusively and report the replacement", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
-    const { ctx } = makeContext({ plugins: new Map([["celerity", plugin]]) });
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const order: string[] = [];
     const runExclusive = async <T>(fn: () => Promise<T>) => {
       order.push("lock");
@@ -254,8 +254,8 @@ describe("watchPluginServices", () => {
 
   it("should restart from the recorded process when lo1 restart replaced it", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
-    const { ctx } = makeContext({ plugins: new Map([["celerity", plugin]]) });
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const held = makeHandle("orders", { pid: 10 });
     const recorded = makeHandle("orders", { pid: 20 });
 
@@ -272,8 +272,8 @@ describe("watchPluginServices", () => {
 
   it("should keep its own handle when the state file records the same process", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "celerity", watchForChanges: () => channel.iterable };
-    const { ctx } = makeContext({ plugins: new Map([["celerity", plugin]]) });
+    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const held = makeHandle("orders", { pid: 10 });
     const recorded = makeHandle("orders", { pid: 10 });
 
@@ -294,14 +294,14 @@ describe("watchPluginServices", () => {
     const configWithTwo: WorkspaceConfig = {
       ...config,
       services: {
-        orders: service({ type: "celerity", mode: "container" }),
+        orders: service({ type: "custom", mode: "container" }),
         billing: service({ type: "broken", mode: "container" }),
       },
     };
     const { ctx } = makeContext({
       config: configWithTwo,
       plugins: new Map<string, Plugin>([
-        ["celerity", { name: "celerity", watchForChanges: () => started }],
+        ["custom", { name: "custom", watchForChanges: () => started }],
         [
           "broken",
           {

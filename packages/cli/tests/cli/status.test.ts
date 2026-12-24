@@ -316,7 +316,7 @@ describe("getWorkspaceStatus", () => {
     const config = {
       ...makeConfig({ api: {} }),
       proxy: { enabled: false, port: 80, tld: "local" },
-      plugins: { celerity: "@lo1/plugin-celerity" },
+      plugins: { custom: "@acme/lo1-plugin-custom" },
     };
     const deps = makeDeps({
       readState: mock(() => Promise.resolve(makeWorkspaceState({ infraServices: [] }))),
