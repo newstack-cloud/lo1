@@ -10,13 +10,18 @@ export type ServiceProxy = z.infer<typeof serviceProxySchema>;
 
 export const serviceConfigSchema = z.object({
   type: z.string(),
-  path: z.string(),
+  path: z.string().default("."),
   port: z.number().optional(),
   hostPort: z.number().optional(),
   mode: z.enum(["dev", "container", "skip"]).default("dev"),
   command: z.string().optional(),
   containerImage: z.string().optional(),
-  plugin: z.record(z.string(), z.unknown()).optional(),
+  /** The settings, or the path from the workspace of a module that exports them. */
+  plugin: z
+    .union([z.record(z.string(), z.unknown()), z.string()], {
+      error: "Expected the plugin's settings, or the path of a module that exports them",
+    })
+    .optional(),
   compose: z.string().optional(),
   env: z.record(z.string(), z.string()).optional(),
   proxy: serviceProxySchema.optional(),

@@ -38,7 +38,7 @@ export interface Plugin<Config = unknown> {
 
   /**
    * Validates a service's `plugin` settings, and can fill in defaults. Without
-   * it, a service's `config` is what the user wrote, or `{}`.
+   * it, a service's `config` is what the user gave, or `{}`.
    */
   config?: StandardSchemaV1<unknown, Config>;
 
@@ -94,7 +94,7 @@ export type PluginService<Config = unknown> = {
   /** As set in `lo1.yaml`. Pass it to the plan's `ports` so users can choose the host port. */
   hostPort?: number;
   /**
-   * The service's `plugin` settings. A `${{ <service>.<output> }}` reference is
+   * The service's `plugin` settings, as `Plugin.config` returned them. A `${{ <service>.<output> }}` reference is
    * still text here, because the address it stands for depends on where it's used.
    * lo1 fills in references in a container's `command`, `entrypoint` and
    * `environment`, a process's `command` and `env`, a `TaskSpec`'s `command` and
