@@ -16,7 +16,9 @@ export class ConfigError extends Lo1Error {
   }
 }
 
-function formatZodIssues(issues: { path: PropertyKey[]; message: string }[]): string {
+export type ConfigIssue = { path: PropertyKey[]; message: string };
+
+export function formatIssues(issues: ConfigIssue[]): string {
   return issues
     .map((issue) => {
       const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
@@ -45,7 +47,7 @@ export async function loadWorkspaceConfig(configPath = "lo1.yaml"): Promise<Work
   const result = workspaceSchema.safeParse(parsed);
   if (!result.success) {
     debug("validation failed: %d issues", result.error.issues.length);
-    const details = formatZodIssues(result.error.issues);
+    const details = formatIssues(result.error.issues);
     throw new ConfigError(`Invalid config in ${configPath}:\n${details}`, result.error);
   }
 

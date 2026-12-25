@@ -97,6 +97,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     writeState: mock(() => Promise.resolve()),
     removeState: mock(() => Promise.resolve()),
     findPortConflicts: mock(() => Promise.resolve([])),
+    initLogDir: mock(() => Promise.resolve()),
     ...overrides,
   };
 }
@@ -571,6 +572,135 @@ describe("startWorkspace", () => {
 
     // removeState called for cleanup before normal flow writes new state
     expect(deps.removeState).toHaveBeenCalledTimes(1);
+  });
+
+  describe("when a previous run is still up", () => {
+    const previous: WorkspaceState = {
+      workspaceName: "my-platform",
+      projectName: "lo1-my-platform",
+      fileArgs: [".lo1/docker-compose.yml"],
+      workspaceDir: ".",
+      services: {},
+    };
+
+    it("should leave it running when a service's plugin settings are wrong", async () => {
+      const config = makeConfig({ plugins: { box: "./box.mjs" } });
+      config.services.api = { ...config.services.api, type: "box" };
+      const box: Plugin = {
+        api: 1,
+        plan: () => ({ run: { kind: "process", command: "run" } }),
+        config: {
+          "~standard": {
+            version: 1,
+            vendor: "test",
+            validate: () => ({ issues: [{ message: "Expected a number" }] }),
+          },
+        },
+      };
+      const onLoaded = mock(() => {});
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        loadPlugins: mock(() => Promise.resolve(new Map([["box", box]]))),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({ onLoaded }, deps)).rejects.toThrow("Expected a number");
+
+      expect(onLoaded).not.toHaveBeenCalled();
+      expect(deps.composeDown).not.toHaveBeenCalled();
+      expect(deps.removeState).not.toHaveBeenCalled();
+      expect(deps.writeComposeFile).not.toHaveBeenCalled();
+      expect(deps.initLogDir).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when interrupted while loading", async () => {
+      const controller = new AbortController();
+      const deps = makeDeps({
+        loadPlugins: mock(() => {
+          controller.abort();
+          return Promise.resolve(new Map<string, Plugin>());
+        }),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      const onLoaded = mock(() => {});
+
+      await expect(
+        startWorkspace({ signal: controller.signal, onLoaded }, deps),
+      ).rejects.toThrow("Startup aborted");
+
+      expect(onLoaded).not.toHaveBeenCalled();
+      expect(deps.composeDown).not.toHaveBeenCalled();
+      expect(deps.removeState).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when a DNS credential is missing", async () => {
+      const config = makeConfig({
+        proxy: {
+          enabled: true,
+          port: 80,
+          tld: "local",
+          tls: {
+            enabled: true,
+            port: 443,
+            mode: "acme",
+            acme: { provider: "cloudflare", tokenEnv: "LO1_TEST_UNSET", domains: [], env: [] },
+          },
+        },
+      } as unknown as Partial<WorkspaceConfig>);
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("LO1_TEST_UNSET");
+
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should call onLoaded, stop the previous run, clear its logs, then check ports", async () => {
+      const calls: string[] = [];
+      const record = (name: string) =>
+        mock(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          calls.push(name);
+        });
+      const deps = makeDeps({
+        readState: mock(() => Promise.resolve(previous)),
+        composeDown: record("composeDown"),
+        removeState: record("removeState"),
+        initLogDir: record("initLogDir"),
+        findPortConflicts: mock(async () => {
+          calls.push("findPortConflicts");
+          return [];
+        }),
+      });
+
+      await startWorkspace({ onLoaded: () => calls.push("onLoaded") }, deps);
+
+      expect(calls).toEqual([
+        "onLoaded",
+        "composeDown",
+        "removeState",
+        "initLogDir",
+        "findPortConflicts",
+      ]);
+    });
+
+    it("should keep its state and logs when stopping it fails", async () => {
+      const onLoaded = mock(() => {});
+      const deps = makeDeps({
+        readState: mock(() => Promise.resolve(previous)),
+        composeDown: mock(() => Promise.reject(new Error("docker is not running"))),
+      });
+
+      await expect(startWorkspace({ onLoaded }, deps)).rejects.toThrow("docker is not running");
+
+      // lo1 up tears down what's recorded once this is called, which finishes the stop.
+      expect(onLoaded).toHaveBeenCalledTimes(1);
+      expect(deps.removeState).not.toHaveBeenCalled();
+      expect(deps.initLogDir).not.toHaveBeenCalled();
+    });
   });
 
   it("should skip cleanup when no stale state exists", async () => {

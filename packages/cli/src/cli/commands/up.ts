@@ -10,7 +10,7 @@ import { startService, type ServiceHandle } from "../../orchestrator/service";
 import { executeHook } from "../../hooks/executor";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { collectDomains, serviceUrl } from "../../proxy/domains";
-import { initLogDir, appendLog, logDir } from "../../logs/writer";
+import { appendLog, logDir } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import type { WorkspaceConfig } from "@lo1/sdk";
 import type { OrchestratorEvent, StartResult } from "../../orchestrator/types";
@@ -124,6 +124,8 @@ function waitForShutdownSignal(controller: AbortController): Promise<void> {
 
 type TeardownOptions = {
   workspaceDir: string;
+  /** Whether the new config was loaded. Until then, any recorded run is the previous one. */
+  loaded: boolean;
   handles?: Awaited<ReturnType<typeof startWorkspace>>["handles"];
   logsHandle?: { kill: () => void };
   skipTeardown: boolean;
@@ -131,7 +133,8 @@ type TeardownOptions = {
   onEvent: (event: OrchestratorEvent) => void;
 };
 
-async function teardown(opts: TeardownOptions): Promise<void> {
+export async function teardown(opts: TeardownOptions): Promise<void> {
+  if (!opts.loaded) return;
   opts.logsHandle?.kill();
 
   if (opts.skipTeardown) {
@@ -243,7 +246,6 @@ export const upCommand = new Command("up")
     const workspaceDir = process.cwd();
 
     await acquireSudo();
-    await initLogDir(workspaceDir);
 
     const formatEvent = createEventFormatter();
     // After startup completes, suppress service output from stdout.
@@ -264,6 +266,7 @@ export const upCommand = new Command("up")
 
     let result: Awaited<ReturnType<typeof startWorkspace>> | undefined;
     let startupError: unknown;
+    let loaded = false;
     try {
       result = await startWorkspace({
         workspaceDir,
@@ -272,6 +275,9 @@ export const upCommand = new Command("up")
         detached,
         signal: controller.signal,
         onEvent,
+        onLoaded: () => {
+          loaded = true;
+        },
       });
 
       logOnly = true;
@@ -299,6 +305,7 @@ export const upCommand = new Command("up")
 
     await teardown({
       workspaceDir,
+      loaded,
       handles: result?.handles,
       logsHandle: result?.logsHandle,
       skipTeardown,
