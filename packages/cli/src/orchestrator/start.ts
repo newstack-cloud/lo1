@@ -1,3 +1,4 @@
+import { format } from "node:util";
 import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
@@ -520,9 +521,11 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
 
 export function createLogger(emit: (event: OrchestratorEvent) => void) {
   return {
-    info: (msg: string) => emit({ kind: "phase", phase: msg }),
-    warn: (msg: string) => emit({ kind: "error", message: msg }),
-    error: (msg: string) => emit({ kind: "error", message: msg }),
+    info: (msg: string, ...args: unknown[]) => emit({ kind: "phase", phase: format(msg, ...args) }),
+    warn: (msg: string, ...args: unknown[]) =>
+      emit({ kind: "error", message: format(msg, ...args) }),
+    error: (msg: string, ...args: unknown[]) =>
+      emit({ kind: "error", message: format(msg, ...args) }),
     debug: () => {},
   };
 }
