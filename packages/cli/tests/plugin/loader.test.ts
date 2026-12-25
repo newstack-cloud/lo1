@@ -19,7 +19,10 @@ const context: PluginContext = {
   },
 };
 
-const makePlugin = (name: string): Plugin => ({ name });
+const makePlugin = (): Plugin => ({
+  api: 1,
+  plan: () => ({ run: { kind: "process", command: "run" } }),
+});
 
 const makeImportFn = (factory: unknown): ImportFn =>
   mock<ImportFn>(() => Promise.resolve({ default: factory }));
@@ -48,7 +51,7 @@ describe("resolveSpecifier", () => {
 
 describe("loadPlugin", () => {
   it("should call factory with correct PluginContext", async () => {
-    const factory = mock(() => makePlugin("test"));
+    const factory = mock(() => makePlugin());
     const importFn = makeImportFn(factory);
 
     await loadPlugin("@lo1/test-plugin", context, importFn);
@@ -57,7 +60,7 @@ describe("loadPlugin", () => {
   });
 
   it("should return Plugin from factory", async () => {
-    const plugin = makePlugin("test");
+    const plugin = makePlugin();
     const importFn = makeImportFn(() => plugin);
 
     const result = await loadPlugin("@lo1/test-plugin", context, importFn);
@@ -85,41 +88,19 @@ describe("loadPlugin", () => {
     await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
     await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/not a function/);
   });
-
-  it("should throw PluginError when factory returns no name", async () => {
-    const importFn = makeImportFn(() => ({ name: "" }));
-
-    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
-    await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/no name/);
-  });
 });
 
 describe("loadPlugins", () => {
-  it("should load multiple plugins into Map", async () => {
-    const importFn = mock<ImportFn>((specifier) => {
-      const name = specifier === "@lo1/plugin-a" ? "alpha" : "beta";
-      return Promise.resolve({ default: () => makePlugin(name) });
-    });
-
-    const result = await loadPlugins(
-      { alpha: "@lo1/plugin-a", beta: "@lo1/plugin-b" },
-      context,
-      importFn,
+  it("should key each plugin by the type it is declared under", async () => {
+    const plugins: Record<string, Plugin> = { "@acme/a": makePlugin(), "@acme/b": makePlugin() };
+    const importFn = mock<ImportFn>((specifier) =>
+      Promise.resolve({ default: () => plugins[specifier] }),
     );
 
-    expect(result.size).toBe(2);
-    expect(result.get("alpha")!.name).toBe("alpha");
-    expect(result.get("beta")!.name).toBe("beta");
-  });
+    const result = await loadPlugins({ alpha: "@acme/a", beta: "@acme/b" }, context, importFn);
 
-  it("should throw PluginError on name mismatch", async () => {
-    const importFn = makeImportFn(() => makePlugin("wrong-name"));
-
-    await expect(
-      loadPlugins({ expected: "@lo1/plugin" }, context, importFn),
-    ).rejects.toThrow(PluginError);
-    await expect(
-      loadPlugins({ expected: "@lo1/plugin" }, context, importFn),
-    ).rejects.toThrow(/returned name "wrong-name" but was declared as "expected"/);
+    expect([...result.keys()]).toEqual(["alpha", "beta"]);
+    expect(result.get("alpha")).toBe(plugins["@acme/a"]);
+    expect(result.get("beta")).toBe(plugins["@acme/b"]);
   });
 });

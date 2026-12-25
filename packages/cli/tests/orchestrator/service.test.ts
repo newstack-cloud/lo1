@@ -6,9 +6,8 @@ import {
   type StartServiceDeps,
 } from "../../src/orchestrator/service";
 import { ReadinessProbeError } from "../../src/readiness/probe";
-import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import type { EndpointRegistry } from "../../src/discovery/registry";
-import { projectId, networkId } from "../../src/compose/generate";
 
 function makeConfig(services: Record<string, Partial<ServiceConfig>> = {}): WorkspaceConfig {
   const svcEntries: Record<string, ServiceConfig> = {};
@@ -54,15 +53,6 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
       stop: mock(() => Promise.resolve(0 as number | null)),
       exitPromise: new Promise<number | null>(() => {}),
     })),
-    startContainer: mock((_opts) =>
-      Promise.resolve({
-        serviceName: _opts.serviceName,
-        containerId: "abc123",
-        running: true,
-        stop: mock(() => Promise.resolve()),
-        exitPromise: new Promise<number | null>(() => {}),
-      }),
-    ),
     executeHook: mock((_name, _cmd, _opts) => Promise.resolve({ exitCode: 0, hookName: _name })),
     buildServiceEnv: mock((_name, _svc, _config, _reg, _plugin, _mode) => ({ PORT: "3000" })),
     waitForReady: mock(() => Promise.resolve()),
@@ -92,7 +82,6 @@ function makeOptions(overrides: Partial<StartServiceOptions> = {}): StartService
     serviceName: "api",
     serviceConfig: config.services.api,
     config,
-    plugin: undefined,
     registry: makeRegistry(),
     pluginEnvVars: {},
     workspaceDir: "/workspace",
@@ -127,139 +116,6 @@ describe("startService", () => {
     expect(handle.type).toBe("process");
   });
 
-  it("should use ContainerRunner when plugin has configureContainer", async () => {
-    const plugin: Plugin = {
-      name: "custom",
-      configureContainer: mock(async (_input) => ({
-        image: "custom:latest",
-        cmd: ["run"],
-        envVars: {},
-        binds: [],
-        workingDir: "/app",
-      })),
-    };
-
-    const deps = makeDeps();
-    const options = makeOptions({ plugin });
-
-    const handle = await startService(options, deps);
-
-    expect(handle.serviceName).toBe("api");
-    expect(handle.type).toBe("container");
-    expect(deps.startContainer).toHaveBeenCalledTimes(1);
-    expect(plugin.configureContainer).toHaveBeenCalledTimes(1);
-  });
-
-  it("should publish a plugin container's port where the registry advertises it", async () => {
-    const plugin: Plugin = {
-      name: "custom",
-      configureContainer: mock(async (_input) => ({
-        image: "custom:latest",
-        cmd: ["run"],
-        envVars: {},
-        binds: [],
-        workingDir: "/app",
-      })),
-    };
-    const deps = makeDeps();
-
-    await startService(makeOptions({ plugin }), deps);
-
-    const [opts] = (deps.startContainer as ReturnType<typeof mock>).mock.calls[0];
-    expect(opts.ports).toEqual(["3000:3000"]);
-  });
-
-  it("should wait for a plugin-container init task to exit, and fail on a non-zero code", async () => {
-    const plugin: Plugin = {
-      name: "custom",
-      configureContainer: mock(async () => ({
-        image: "custom:latest",
-        cmd: ["migrate"],
-        envVars: {},
-        binds: [],
-        workingDir: "/app",
-      })),
-    };
-    const containerExiting = (code: number) =>
-      mock(() =>
-        Promise.resolve({
-          serviceName: "api",
-          containerId: "abc123",
-          running: true,
-          stop: mock(() => Promise.resolve()),
-          exitPromise: new Promise<number | null>(() => {}),
-          waitForExit: () => Promise.resolve(code),
-          releaseLogs: () => {},
-        }),
-      );
-    const serviceConfig = { ...makeOptions().serviceConfig, initTask: true };
-
-    await expect(
-      startService(
-        makeOptions({ plugin, serviceConfig }),
-        makeDeps({ startContainer: containerExiting(0) }),
-      ),
-    ).resolves.toBeDefined();
-    await expect(
-      startService(
-        makeOptions({ plugin, serviceConfig }),
-        makeDeps({ startContainer: containerExiting(2) }),
-      ),
-    ).rejects.toThrow('Init task "api" exited with code 2');
-  });
-
-  it("should remove a failed init task's container before reporting the failure", async () => {
-    const plugin: Plugin = {
-      name: "custom",
-      configureContainer: mock(async () => ({
-        image: "custom:latest",
-        cmd: ["migrate"],
-        envVars: {},
-        binds: [],
-        workingDir: "/app",
-      })),
-    };
-    const stop = mock(() => Promise.resolve());
-    const startContainer = mock(() =>
-      Promise.resolve({
-        serviceName: "api",
-        containerId: "abc123",
-        running: false,
-        stop,
-        exitPromise: Promise.resolve(null),
-        waitForExit: () => Promise.resolve(1),
-        releaseLogs: () => {},
-      }),
-    );
-    const serviceConfig = { ...makeOptions().serviceConfig, initTask: true };
-
-    await expect(
-      startService(makeOptions({ plugin, serviceConfig }), makeDeps({ startContainer })),
-    ).rejects.toThrow("exited with code 1");
-    expect(stop).toHaveBeenCalled();
-  });
-
-  it("should call configureContainer with correct ContainerInput", async () => {
-    const configureFn = mock(async (_input) => ({
-      image: "test:latest",
-      cmd: ["start"],
-      envVars: {},
-      binds: [],
-      workingDir: "/app",
-    }));
-
-    const plugin: Plugin = { name: "custom", configureContainer: configureFn };
-    const deps = makeDeps();
-    const options = makeOptions({ plugin });
-
-    await startService(options, deps);
-
-    const input = (configureFn as ReturnType<typeof mock>).mock.calls[0][0];
-    expect(input.serviceName).toBe("api");
-    expect(input.networkName).toBe(`${projectId("my-platform")}_${networkId("my-platform")}`);
-    expect(input.mode).toBe("dev");
-  });
-
   it("should return compose handle for container-mode with containerImage", async () => {
     const config = makeConfig({
       api: { mode: "container", containerImage: "myapp:latest", command: undefined },
@@ -275,7 +131,6 @@ describe("startService", () => {
     expect(handle.type).toBe("compose");
     expect(handle.running).toBe(true);
     expect(deps.startProcess).not.toHaveBeenCalled();
-    expect(deps.startContainer).not.toHaveBeenCalled();
     const upOpts = (deps.composeUp as ReturnType<typeof mock>).mock.calls[0][0];
     expect(upOpts.services).toEqual(["api"]);
     expect(upOpts.noDeps).toBe(true);
@@ -363,6 +218,19 @@ describe("startService", () => {
     await expect(startService(options, makeDeps())).rejects.toThrow(ServiceStartError);
   });
 
+  it("should say a plugin's service can only run in container mode for now", async () => {
+    const config = makeConfig({ cache: { type: "redis" } });
+    const options = makeOptions({
+      serviceName: "cache",
+      serviceConfig: config.services.cache,
+      config,
+    });
+
+    await expect(startService(options, makeDeps())).rejects.toThrow(
+      /"cache" has type "redis", which a plugin provides.*only run it in container mode/,
+    );
+  });
+
   it("should wait for a dev-mode init task to exit before returning", async () => {
     const config = makeConfig({ migrate: { initTask: true, readinessProbe: "http://x/health" } });
     const deps = makeDeps({ startProcess: exitingProcess(0) });
@@ -380,7 +248,8 @@ describe("startService", () => {
 
   it("should fail when a dev-mode init task exits non-zero", async () => {
     const config = makeConfig({ migrate: { initTask: true } });
-    const deps = makeDeps({ startProcess: exitingProcess(3) });
+    const startProcess = exitingProcess(3);
+    const deps = makeDeps({ startProcess });
     const options = makeOptions({
       serviceName: "migrate",
       serviceConfig: config.services.migrate,
@@ -390,6 +259,7 @@ describe("startService", () => {
     await expect(startService(options, deps)).rejects.toThrow(
       'Init task "migrate" exited with code 3',
     );
+    expect(startProcess.mock.results[0].value.stop).toHaveBeenCalled();
   });
 
   it("should run postStart only after a dev-mode init task has exited", async () => {
@@ -507,28 +377,7 @@ describe("startService", () => {
     expect(mode).toBe("host");
   });
 
-  it("should pass 'container' consumer mode for plugin container runner", async () => {
-    const plugin: Plugin = {
-      name: "custom",
-      configureContainer: mock(async () => ({
-        image: "test:latest",
-        cmd: [],
-        envVars: {},
-        binds: [],
-        workingDir: "/app",
-      })),
-    };
-
-    const deps = makeDeps();
-    const options = makeOptions({ plugin });
-
-    await startService(options, deps);
-
-    const mode = (deps.buildServiceEnv as ReturnType<typeof mock>).mock.calls[0][5];
-    expect(mode).toBe("container");
-  });
-
-  it("should throw on dev-mode service with no command and no plugin", async () => {
+  it("should throw on dev-mode service with no command", async () => {
     const config = makeConfig({ api: { command: undefined } });
     const deps = makeDeps();
     const options = makeOptions({ serviceConfig: config.services.api, config });

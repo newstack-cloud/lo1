@@ -1,5 +1,4 @@
-import { join } from "node:path";
-import type { Plugin, PluginContext, WorkspaceConfig, ComposeContribution } from "@lo1/sdk";
+import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 
@@ -16,7 +15,6 @@ import {
   discoverExtraComposeServices,
   extraComposeFile,
   extraComposeInitTasks,
-  networkId,
 } from "../compose/generate";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
@@ -98,8 +96,6 @@ function createDefaultDeps(): OrchestratorDeps {
     composeLogs,
     discoverExtraComposeServices,
     composeDown: (opts) => import("../runner/compose").then((m) => m.composeDown(opts)),
-    ensureNetwork: (project, key) =>
-      import("../runner/compose").then((m) => m.ensureComposeNetwork(project, key)),
     composePs: (opts) => import("../runner/compose").then((m) => m.composePs(opts)),
     startService: defaultStartService,
     executeHook,
@@ -162,11 +158,6 @@ export async function startWorkspace(
     emit,
   );
 
-  // With no infrastructure, nothing has created the network plugin containers join.
-  if (composeResult.infraServices.length === 0) {
-    await deps.ensureNetwork(composeResult.projectName, networkId(config.name));
-  }
-
   if (config.proxy?.tls?.enabled && caddyResult.internalDomains.length > 0) {
     debug("startWorkspace: trusting Caddy CA for %d domain(s)", caddyResult.internalDomains.length);
     emit({ kind: "phase", phase: "Trusting Caddy CA" });
@@ -188,14 +179,7 @@ export async function startWorkspace(
 
   await runWorkspaceHook({ hookName: "postInfrastructure", ...hookCtx });
 
-  debug("startWorkspace: provisioning infrastructure");
-  emit({ kind: "phase", phase: "Provisioning infrastructure" });
-  await runPluginProvisioning(config, plugins, registry, workspaceDir);
-
-  debug("startWorkspace: seeding data");
-  emit({ kind: "phase", phase: "Seeding data" });
-  await runPluginSeeding(config, plugins, registry, workspaceDir);
-  timer.mark("setup", hasSetupWork(config, plugins));
+  timer.mark("setup", Boolean(config.hooks?.postInfrastructure));
 
   debug("startWorkspace: starting services");
   emit({ kind: "phase", phase: "Starting services" });
@@ -265,15 +249,6 @@ function createPhaseTimer() {
   };
 }
 
-/** Whether anything runs between infrastructure and services worth timing on its own. */
-function hasSetupWork(config: WorkspaceConfig, plugins: Map<string, Plugin>): boolean {
-  if (config.hooks?.postInfrastructure) return true;
-  return Object.values(config.services).some((service) => {
-    const plugin = plugins.get(service.type);
-    return Boolean(plugin?.provisionInfra || plugin?.seedData);
-  });
-}
-
 async function cleanupStaleWorkspace(
   deps: OrchestratorDeps,
   workspaceDir: string,
@@ -322,12 +297,9 @@ async function prepareWorkspaceConfig(
   const plugins = await deps.loadPlugins(config.plugins ?? {}, context);
   validatePluginTypes(config, plugins);
 
-  emit({ kind: "phase", phase: "Collecting compose contributions" });
-  const contributions = await collectContributions(config, plugins);
-
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   await prepareTls(deps, config, workspaceDir);
-  const composeResult = deps.generateCompose(config, contributions);
+  const composeResult = deps.generateCompose(config);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
   await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars);
 
@@ -364,9 +336,8 @@ async function prepareTls(
 }
 
 /**
- * Starts the infrastructure layer: plugin contributions, the proxy and the
- * extraCompose services. lo1 services that run through compose are started
- * later, in their dependency layer.
+ * Starts the infrastructure layer: the proxy and the extraCompose services. lo1
+ * services that run through compose are started later, in their dependency layer.
  */
 async function startInfrastructure(
   deps: OrchestratorDeps,
@@ -459,32 +430,6 @@ function validatePluginTypes(config: WorkspaceConfig, plugins: Map<string, Plugi
   }
 }
 
-async function collectContributions(
-  config: WorkspaceConfig,
-  plugins: Map<string, Plugin>,
-): Promise<ComposeContribution[]> {
-  const contributions: ComposeContribution[] = [];
-
-  for (const [typeName, plugin] of plugins) {
-    if (!plugin.contributeCompose) continue;
-
-    const pluginServices: Record<string, (typeof config.services)[string]> = {};
-    for (const [name, svc] of Object.entries(config.services)) {
-      if (svc.type === typeName) pluginServices[name] = svc;
-    }
-
-    if (Object.keys(pluginServices).length > 0) {
-      const contribution = await plugin.contributeCompose({
-        services: pluginServices,
-        workspaceDir: config.name,
-      });
-      contributions.push(contribution);
-    }
-  }
-
-  return contributions;
-}
-
 export function buildServiceState(handles: ServiceHandle[]): Record<string, ServiceState> {
   const services: Record<string, ServiceState> = {};
   for (const h of handles) {
@@ -499,14 +444,6 @@ export function buildServiceState(handles: ServiceHandle[]): Record<string, Serv
   return services;
 }
 
-function buildEndpointMap(registry: EndpointRegistry): Record<string, string> {
-  const endpoints: Record<string, string> = {};
-  for (const [name, ep] of registry.endpoints) {
-    endpoints[name] = ep.internalUrl;
-  }
-  return endpoints;
-}
-
 async function runWorkspaceHook(ctx: WorkspaceHookContext): Promise<void> {
   const command = ctx.config.hooks?.[ctx.hookName];
   if (!command) return;
@@ -518,57 +455,6 @@ async function runWorkspaceHook(ctx: WorkspaceHookContext): Promise<void> {
     signal: ctx.signal,
     onOutput: (output) => ctx.emit({ kind: "hook", hook: ctx.hookName, output }),
   });
-}
-
-async function runPluginProvisioning(
-  config: WorkspaceConfig,
-  plugins: Map<string, Plugin>,
-  registry: EndpointRegistry,
-  workspaceDir: string,
-): Promise<void> {
-  const endpoints = buildEndpointMap(registry);
-  const promises: Promise<unknown>[] = [];
-
-  for (const [name, service] of Object.entries(config.services)) {
-    const plugin = plugins.get(service.type);
-    if (!plugin?.provisionInfra) continue;
-
-    promises.push(
-      plugin.provisionInfra({
-        serviceName: name,
-        servicePath: join(workspaceDir, service.path),
-        endpoints,
-      }),
-    );
-  }
-
-  await Promise.all(promises);
-}
-
-async function runPluginSeeding(
-  config: WorkspaceConfig,
-  plugins: Map<string, Plugin>,
-  registry: EndpointRegistry,
-  workspaceDir: string,
-): Promise<void> {
-  const endpoints = buildEndpointMap(registry);
-  const promises: Promise<unknown>[] = [];
-
-  for (const [name, service] of Object.entries(config.services)) {
-    const plugin = plugins.get(service.type);
-    if (!plugin?.seedData) continue;
-
-    promises.push(
-      plugin.seedData({
-        serviceName: name,
-        servicePath: join(workspaceDir, service.path),
-        mode: "run",
-        endpoints,
-      }),
-    );
-  }
-
-  await Promise.all(promises);
 }
 
 async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHandle[]> {
@@ -594,7 +480,6 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
             serviceName: name,
             serviceConfig,
             config: ctx.config,
-            plugin: ctx.plugins.get(serviceConfig.type),
             registry: ctx.registry,
             pluginEnvVars: ctx.pluginEnvVars,
             workspaceDir: ctx.workspaceDir,

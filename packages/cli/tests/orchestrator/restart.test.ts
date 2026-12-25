@@ -1,5 +1,6 @@
 import { describe, it, expect, mock } from "bun:test";
-import type { Plugin, RestartSignal, ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
+import { resolve } from "node:path";
+import type { Plugin, ServiceConfig, WatchSignal, WorkspaceConfig } from "@lo1/sdk";
 import { restartService, type RestartContext } from "../../src/orchestrator/restart";
 import { watchPluginServices } from "../../src/orchestrator/watch";
 import type { ServiceHandle } from "../../src/orchestrator/service";
@@ -24,7 +25,7 @@ const config: WorkspaceConfig = {
   services: {
     api: service({ port: 3000, hooks: { preStop: "./drain.sh" } }),
     seed: service({ initTask: true }),
-    orders: service({ type: "custom", mode: "container" }),
+    orders: service({ type: "custom", mode: "container", containerImage: "orders:1" }),
     off: service({ mode: "skip" }),
   },
 };
@@ -84,7 +85,7 @@ describe("restartService", () => {
       ...config,
       services: {
         ...config.services,
-        orders: service({ type: "custom", mode: "container", hooks: { preStop: "./drain.sh" } }),
+        orders: service({ type: "custom", mode: "container", containerImage: "orders:1", hooks: { preStop: "./drain.sh" } }),
       },
     };
     const { ctx, events } = makeContext({
@@ -110,8 +111,8 @@ describe("restartService", () => {
 
     await restartService("orders", exited, ctx);
 
-    // The old container is removed first, so its name is free for the new one,
-    // and a container that has already exited gets no preStop hook.
+    // The container an older lo1 left is removed first, and gets no preStop hook
+    // because it has already exited.
     expect(calls).toEqual(["stop", "start"]);
     expect(statuses(events)).toEqual(["starting", "started"]);
   });
@@ -136,11 +137,19 @@ describe("restartService", () => {
   });
 });
 
+function watchingPlugin(watch: Plugin["watch"]): Plugin {
+  return {
+    api: 1,
+    plan: () => ({ run: { kind: "containers", containers: { main: { image: "app" } } } }),
+    watch,
+  };
+}
+
 function signalChannel() {
-  const queue: RestartSignal[] = [];
+  const queue: WatchSignal[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
-  const iterable: AsyncIterable<RestartSignal> = {
+  const iterable: AsyncIterable<WatchSignal> = {
     [Symbol.asyncIterator]: () => ({
       async next() {
         while (queue.length === 0 && !closed) await new Promise<void>((r) => (wake = r));
@@ -156,7 +165,7 @@ function signalChannel() {
   };
   return {
     iterable,
-    send(signal: RestartSignal) {
+    send(signal: WatchSignal) {
       queue.push(signal);
       wake?.();
     },
@@ -164,14 +173,34 @@ function signalChannel() {
 }
 
 describe("watchPluginServices", () => {
+  it("should tell the plugin which service to watch, with absolute paths and its settings", () => {
+    const watch = mock((_context: unknown) => signalChannel().iterable);
+    const { ctx } = makeContext({
+      config: {
+        ...config,
+        services: { orders: service({ type: "custom", plugin: { runtime: "node" } }) },
+      },
+      plugins: new Map([["custom", watchingPlugin(watch)]]),
+    });
+
+    void watchPluginServices([], ctx).stop();
+
+    expect(watch.mock.calls[0][0]).toMatchObject({
+      name: "orders",
+      path: resolve("/ws/svc"),
+      config: { runtime: "node" },
+      workspace: { name: "shop", dir: resolve("/ws") },
+    });
+  });
+
   it("should restart a service when its plugin signals a change and keep the new handle", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     const { ctx, events } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const handles = [makeHandle("orders", { type: "container" })];
 
     const watcher = watchPluginServices(handles, ctx);
-    channel.send({ reason: "source changed" });
+    channel.send({ action: "restart", reason: "source changed" });
     await new Promise((r) => setTimeout(r, 20));
     await watcher.stop();
 
@@ -181,7 +210,7 @@ describe("watchPluginServices", () => {
 
   it("should report a failed restart and keep watching", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     const startService = mock()
       .mockImplementationOnce(() => Promise.reject(new Error("boom")))
       .mockImplementation((opts) => Promise.resolve(makeHandle(opts.serviceName, { pid: 3 })));
@@ -192,9 +221,9 @@ describe("watchPluginServices", () => {
     const handles = [makeHandle("orders", { type: "container" })];
 
     const watcher = watchPluginServices(handles, ctx);
-    channel.send({ reason: "first" });
+    channel.send({ action: "restart", reason: "first" });
     await new Promise((r) => setTimeout(r, 20));
-    channel.send({ reason: "second" });
+    channel.send({ action: "restart", reason: "second" });
     await new Promise((r) => setTimeout(r, 20));
     watcher.stop();
 
@@ -204,7 +233,7 @@ describe("watchPluginServices", () => {
 
   it("should let a restart under way finish before stop() resolves", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     let finishStart: () => void = () => {};
     const startService = mock(
       (opts: { serviceName: string }) =>
@@ -217,7 +246,7 @@ describe("watchPluginServices", () => {
     const handles = [makeHandle("orders", { type: "container" })];
 
     const watcher = watchPluginServices(handles, ctx);
-    channel.send({ reason: "changed" });
+    channel.send({ action: "restart", reason: "changed" });
     await new Promise((r) => setTimeout(r, 20));
     const stopped = watcher.stop();
     finishStart();
@@ -228,7 +257,7 @@ describe("watchPluginServices", () => {
 
   it("should run each restart exclusively and report the replacement", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const order: string[] = [];
     const runExclusive = async <T>(fn: () => Promise<T>) => {
@@ -245,7 +274,7 @@ describe("watchPluginServices", () => {
       runExclusive,
       onReplaced,
     });
-    channel.send({ reason: "changed" });
+    channel.send({ action: "restart", reason: "changed" });
     await new Promise((r) => setTimeout(r, 20));
     await watcher.stop();
 
@@ -254,7 +283,7 @@ describe("watchPluginServices", () => {
 
   it("should restart from the recorded process when lo1 restart replaced it", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const held = makeHandle("orders", { pid: 10 });
     const recorded = makeHandle("orders", { pid: 20 });
@@ -262,7 +291,7 @@ describe("watchPluginServices", () => {
     const watcher = watchPluginServices([held], ctx, {
       recordedHandle: async () => recorded,
     });
-    channel.send({ reason: "changed" });
+    channel.send({ action: "restart", reason: "changed" });
     await new Promise((r) => setTimeout(r, 20));
     await watcher.stop();
 
@@ -272,13 +301,13 @@ describe("watchPluginServices", () => {
 
   it("should keep its own handle when the state file records the same process", async () => {
     const channel = signalChannel();
-    const plugin: Plugin = { name: "custom", watchForChanges: () => channel.iterable };
+    const plugin = watchingPlugin(() => channel.iterable);
     const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
     const held = makeHandle("orders", { pid: 10 });
     const recorded = makeHandle("orders", { pid: 10 });
 
     const watcher = watchPluginServices([held], ctx, { recordedHandle: async () => recorded });
-    channel.send({ reason: "changed" });
+    channel.send({ action: "restart", reason: "changed" });
     await new Promise((r) => setTimeout(r, 20));
     await watcher.stop();
 
@@ -287,8 +316,9 @@ describe("watchPluginServices", () => {
   });
 
   it("should stop the watchers it started when a later plugin fails to set up", () => {
+    const signals: AbortSignal[] = [];
     const returned = mock(() => Promise.resolve({ done: true as const, value: undefined }));
-    const started: AsyncIterable<RestartSignal> = {
+    const started: AsyncIterable<WatchSignal> = {
       [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}), return: returned }),
     };
     const configWithTwo: WorkspaceConfig = {
@@ -301,26 +331,62 @@ describe("watchPluginServices", () => {
     const { ctx } = makeContext({
       config: configWithTwo,
       plugins: new Map<string, Plugin>([
-        ["custom", { name: "custom", watchForChanges: () => started }],
+        [
+          "custom",
+          watchingPlugin(({ signal }) => {
+            signals.push(signal);
+            return started;
+          }),
+        ],
         [
           "broken",
-          {
-            name: "broken",
-            watchForChanges: () => {
-              throw new Error("no watcher");
-            },
-          },
+          watchingPlugin(({ signal }) => {
+            signals.push(signal);
+            throw new Error("no watcher");
+          }),
         ],
       ]),
     });
 
     expect(() => watchPluginServices([], ctx)).toThrow("no watcher");
     expect(returned).toHaveBeenCalled();
+    expect(signals.map((s) => s.aborted)).toEqual([true, true]);
   });
 
-  it("should not watch services whose plugin has no watchForChanges", () => {
+  it("should let a waiting generator clean up when watching stops", async () => {
+    let cleanedUp = false;
+    async function* watch({ signal }: { signal: AbortSignal }): AsyncGenerator<WatchSignal> {
+      await new Promise((r) => signal.addEventListener("abort", r, { once: true }));
+      if (!signal.aborted) yield { action: "restart", reason: "changed" };
+      cleanedUp = true;
+    }
+    const { ctx } = makeContext({
+      plugins: new Map<string, Plugin>([
+        ["custom", { api: 1, plan: () => ({ run: { kind: "process", command: "run" } }), watch }],
+      ]),
+    });
+
+    await watchPluginServices([], ctx).stop();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(cleanedUp).toBe(true);
+  });
+
+  it("should ignore a plugin that has nothing to watch", () => {
+    const { ctx, events } = makeContext({
+      plugins: new Map<string, Plugin>([
+        ["custom", { api: 1, plan: () => ({ run: { kind: "process", command: "run" } }) }],
+      ]),
+    });
+
+    void watchPluginServices([], ctx).stop();
+
+    expect(events).toEqual([]);
+  });
+
+  it("should not watch services of a type no plugin provides", () => {
     const watch = mock(() => signalChannel().iterable);
-    const { ctx } = makeContext({ plugins: new Map([["other", { name: "other", watchForChanges: watch }]]) });
+    const { ctx } = makeContext({ plugins: new Map([["other", watchingPlugin(watch)]]) });
 
     void watchPluginServices([], ctx).stop();
 

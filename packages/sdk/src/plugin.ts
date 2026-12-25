@@ -1,4 +1,4 @@
-import type { ServiceConfig } from "./config/index";
+import type { StandardSchemaV1 } from "./standard-schema";
 
 export interface Logger {
   info(message: string, ...args: unknown[]): void;
@@ -7,65 +7,190 @@ export interface Logger {
   debug(message: string, ...args: unknown[]): void;
 }
 
-export interface PluginContext {
+export type PluginContext = {
   workspaceDir: string;
   workspaceName: string;
   logger: Logger;
-}
+};
 
-export type PluginFactory = (context: PluginContext) => Plugin | Promise<Plugin>;
+/**
+ * The default export of a plugin module. The plugin it returns serves every
+ * service of its type.
+ */
+export type PluginFactory<Config = unknown> = (
+  context: PluginContext,
+) => Plugin<Config> | Promise<Plugin<Config>>;
 
-export interface Plugin {
-  /** Plugin identifier — matches service `type` in manifest. */
-  name: string;
+/**
+ * Provides a service type. The key a plugin is declared under in `lo1.yaml` is
+ * the `type` its services use.
+ *
+ * lo1 first calls `plan` for every service. Then, in dependency order, it calls
+ * each one's `beforeStart`, starts it, waits for it to be healthy and calls
+ * `prepare`. Services that depend on it start after that.
+ *
+ * lo1 refuses a plugin that has any other member, so that an older lo1 never
+ * silently ignores one added later. Keep a plugin's own state in its factory.
+ */
+export interface Plugin<Config = unknown> {
+  /** The plugin API version. lo1 refuses to load a plugin without one it supports. */
+  api: 1;
 
   /**
-   * Inspects all services of this plugin's type and returns
-   * compose service definitions for shared infrastructure.
-   * Called once with ALL services of this type — the plugin deduplicates internally.
+   * Validates a service's `plugin` settings, and can fill in defaults. Without
+   * it, a service's `config` is what the user wrote, or `{}`.
    */
-  contributeCompose?(input: ComposeInput): Promise<ComposeContribution>;
+  config?: StandardSchemaV1<unknown, Config>;
 
   /**
-   * Creates infrastructure resources (tables, buckets, schemas)
-   * after the compose stack is healthy. Called once per service of this type.
+   * Describes what to run and what other services can refer to. Must have no
+   * side effects: nothing has started yet, and nothing may.
    */
-  provisionInfra?(input: ProvisionInput): Promise<ProvisionResult>;
+  plan(service: PluginService<Config>): ServicePlan | Promise<ServicePlan>;
 
   /**
-   * Applies seed data to provisioned infrastructure.
-   * Called once per service of this type, after provisionInfra.
-   */
-  seedData?(input: SeedInput): Promise<SeedResult>;
-
-  /**
-   * Returns the container configuration for running a service.
-   * Only called for services in container/dev mode (not host process mode).
-   */
-  configureContainer?(input: ContainerInput): Promise<ContainerConfig>;
-
-  /**
-   * Sets up file watchers that trigger rebuilds/restarts.
-   * Returns an async iterable that yields restart signals. Optional.
+   * Does work on the host that the service needs before it starts, such as writing
+   * a file that the plan mounts or builds from. It runs on every `lo1 up` and every
+   * restart, after the user's `preStart` hook and before the service's images are
+   * built. On `lo1 up`, the services it depends on are ready; a restart doesn't
+   * check them.
    *
-   * lo1 follows it while `lo1 up` runs in the foreground (not with --detach),
-   * restarting the service on each signal and logging `signal.reason`. It
-   * calls the iterator's `return()` on shutdown, so release watchers there.
+   * On a restart, the old instance is still running, and lo1 leaves it running if
+   * this throws. Don't change a file in a way that would break it.
+   *
+   * `plan` runs first, so it can name a file that doesn't exist yet. Work out the
+   * path the same way in both, such as from `service.path`.
    */
-  watchForChanges?(input: WatchInput): AsyncIterable<RestartSignal>;
+  beforeStart?(context: BeforeStartContext<Config>): Promise<void>;
+
+  /**
+   * Makes a healthy service usable: creates databases or buckets, runs
+   * migrations, loads seed data. It runs on every `lo1 up` and `lo1 restart`,
+   * often against data from last time, so running it again must be safe. On
+   * `lo1 up`, the services it depends on are ready, including their own `prepare`;
+   * a restart doesn't check them.
+   */
+  prepare?(context: PrepareContext<Config>): Promise<void>;
+
+  /** Commands a user can run with `lo1 run <service> <action>`, keyed by name. */
+  actions?: Record<string, PluginAction<Config>>;
+
+  /**
+   * Yields a signal when the service should restart or be prepared again. Called
+   * once for each service while `lo1 up` runs in the foreground. Release watchers
+   * when `signal` aborts: a generator's `finally` doesn't run while it's waiting.
+   * Don't watch files that `beforeStart` writes, or each restart causes another.
+   */
+  watch?(context: WatchContext<Config>): AsyncIterable<WatchSignal>;
 }
 
-export interface ComposeInput {
-  services: Record<string, ServiceConfig>;
-  workspaceDir: string;
-}
+/** A service of the plugin's type, as declared in `lo1.yaml`. */
+export type PluginService<Config = unknown> = {
+  name: string;
+  /** The service's directory, absolute. */
+  path: string;
+  /** As set in `lo1.yaml`. */
+  port?: number;
+  /** As set in `lo1.yaml`. Pass it to the plan's `ports` so users can choose the host port. */
+  hostPort?: number;
+  /**
+   * The service's `plugin` settings. A `${{ <service>.<output> }}` reference is
+   * still text here, because the address it stands for depends on where it's used.
+   * lo1 fills in references in a container's `command`, `entrypoint` and
+   * `environment`, a process's `command` and `env`, a `TaskSpec`'s `command` and
+   * `env`, and the `env` given to `exec`. Elsewhere, use `resolve` in `Viewpoint`,
+   * `BeforeStartContext` or `PrepareContext`. `plan` and `watch` can't read a reference's value.
+   */
+  config: Config;
+  /** `seed/<service name>` in the workspace, absolute. Unset when it doesn't exist. */
+  seedDir?: string;
+  workspace: { name: string; dir: string };
+};
 
-export interface ComposeServiceDef {
-  image: string;
-  ports?: string[];
-  environment?: Record<string, string>;
-  volumes?: string[];
+export type ServicePlan = {
+  run: ContainerRun | ProcessRun;
+  /**
+   * Values that `${{ <service>.<output> }}` in `lo1.yaml` can refer to. lo1 doesn't
+   * look for references in what this returns; use `from.resolve`. Services whose
+   * outputs depend on each other are an error.
+   */
+  outputs?(from: Viewpoint): Record<string, string>;
+  /**
+   * Variables for the services that list this one in `dependsOn`. A value set in
+   * a service's own `env` wins. Two dependencies that set one variable to
+   * different values are an error. As for `outputs`, use `from.resolve` for references.
+   */
+  dependentEnv?(from: Viewpoint): Record<string, string>;
+};
+
+/**
+ * The service as seen by whatever is connecting to it. A process on the host and
+ * a container reach the same service at different addresses, so lo1 asks for
+ * outputs once for each.
+ */
+export type Viewpoint = {
+  /**
+   * Where to reach the service. `port` is a key of the plan's `ports`, `main` by
+   * default. A process has only `main`, the service's own port.
+   */
+  address(port?: string): { host: string; port: number };
+  /**
+   * Fills in the `${{ <service>.<output> }}` references in a setting, with
+   * addresses that work from here. Other text is unchanged.
+   */
+  resolve(text: string): string;
+  /** The service's URL through the proxy, when it has one. */
+  proxyUrl?: string;
+};
+
+/** Containers that lo1 runs in the workspace's Compose project. */
+export type ContainerRun = {
+  kind: "containers";
+  /**
+   * Keyed by a name you choose. In Compose, `main` gets the service's name and any
+   * other is `<service>-<key>`.
+   */
+  containers: { main: ContainerDef } & Record<string, ContainerDef>;
+  /**
+   * Ports to publish, keyed by a name you choose. Service discovery and the proxy
+   * use the one keyed `main`.
+   */
+  ports?: Record<string, ContainerPort>;
+};
+
+export type ContainerPort = {
+  /** The key of the container that listens on the port. Defaults to `main`. */
+  container?: string;
+  /** The port inside the container. */
+  port: number;
+  /** The port on the host. Defaults to `port`. */
+  hostPort?: number | undefined;
+};
+
+/** A command that lo1 runs on the host, in the service's directory. */
+export type ProcessRun = {
+  kind: "process";
+  command: string;
+  env?: Record<string, string>;
+};
+
+/**
+ * Fields other than `mounts` have the names and formats of a Compose service's.
+ * Set `image`, `build` or both; with both, the built image is tagged `image`.
+ * Unlike in a Compose file, `$` is never expanded, so don't escape it. lo1 fills in
+ * `${{ <service>.<output> }}` references in `command`, `entrypoint` and
+ * `environment` only.
+ */
+export type ContainerDef = ContainerSource & {
   command?: string[];
+  entrypoint?: string[];
+  environment?: Record<string, string>;
+  working_dir?: string;
+  user?: string;
+  /**
+   * Without one, the container counts as healthy once it's running, so set one if
+   * `prepare` connects to it.
+   */
   healthcheck?: {
     test: string[];
     interval?: string;
@@ -73,59 +198,145 @@ export interface ComposeServiceDef {
     retries?: number;
     start_period?: string;
   };
-  depends_on?: Record<string, { condition: string }>;
-}
+  /** Keys of other containers in this plan. */
+  depends_on?: Record<
+    string,
+    {
+      condition: "service_started" | "service_healthy" | "service_completed_successfully";
+    }
+  >;
+  mounts?: Mount[];
+};
 
-export interface ComposeContribution {
-  services: Record<string, ComposeServiceDef>;
-  envVars: Record<string, string>;
-}
+type ContainerSource =
+  { image: string; build?: ContainerBuild } | { image?: string; build: ContainerBuild };
 
-export interface ProvisionInput {
-  serviceName: string;
-  servicePath: string;
-  endpoints: Record<string, string>;
-}
+export type ContainerBuild = {
+  /** Absolute. */
+  context: string;
+  dockerfile?: string;
+  args?: Record<string, string>;
+  target?: string;
+};
 
-export interface ProvisionResult {
-  created: string[];
-  skipped: string[];
-}
+export type Mount =
+  | {
+      /** The name of a volume of this service's own. It lasts until `lo1 down --clean`. */
+      volume: string;
+      target: string;
+    }
+  | {
+      /** An absolute path on the host. */
+      path: string;
+      target: string;
+      readOnly?: boolean;
+    };
 
-export interface SeedInput {
-  serviceName: string;
-  servicePath: string;
-  mode: "run" | "test";
-  endpoints: Record<string, string>;
-}
+/**
+ * What `beforeStart` receives. On `lo1 up` the service isn't running yet; on a
+ * restart the old instance still is.
+ */
+export type BeforeStartContext<Config = unknown> = PluginService<Config> & {
+  /**
+   * Fills in the `${{ <service>.<output> }}` references in a setting, with
+   * addresses that work from the plugin's own code. Other text is unchanged.
+   *
+   * Give a container's key in the plan, such as `main`, for addresses that work
+   * from inside it, such as a callback URL that an emulator will call.
+   */
+  resolve(text: string, container?: string): string;
+  /**
+   * Runs one named piece of work, and reports its result and how long it took.
+   * If `run` throws, the error is reported against `title` and thrown again, so
+   * the caller stops there unless it catches it.
+   */
+  step(title: string, run: () => Promise<StepResult | void>): Promise<void>;
+  /**
+   * Runs a command the user configured, such as a migration. `env` returns extra
+   * variables for it, given the addresses that work where the command runs. lo1
+   * doesn't look for references in what it returns; use `from.resolve`. The task's
+   * own `env` wins. Throws if the command exits non-zero.
+   */
+  task(spec: TaskSpec, env?: (from: Viewpoint) => Record<string, string>): Promise<void>;
+  logger: Logger;
+  /** Aborted when the user interrupts lo1. */
+  signal: AbortSignal;
+};
 
-export interface SeedResult {
-  applied: string[];
-}
+/** What `prepare` and actions receive: a healthy service, and the means to work on it. */
+export type PrepareContext<Config = unknown> = BeforeStartContext<Config> & {
+  /** The plan's outputs, with addresses that work from the plugin's own code. */
+  outputs: Record<string, string>;
+  /**
+   * Runs a command, without a shell, in one of the service's containers.
+   * `container` is its key in the plan, such as `main`. References are filled in
+   * only in `env`, so data in `argv` and `input` is passed on as it is. Throws if it
+   * exits non-zero.
+   */
+  exec(container: string, argv: string[], options?: ExecOptions): Promise<ExecResult>;
+};
 
-export interface ContainerInput {
-  serviceName: string;
-  servicePath: string;
-  servicePort: string;
-  mode: "dev" | "container";
-  networkName: string;
-  endpoints: Record<string, string>;
-}
+/** `unchanged` when there was nothing to do. A step that returns nothing is `done`. */
+export type StepResult = "done" | "unchanged";
 
-export interface ContainerConfig {
-  image: string;
-  cmd: string[];
-  envVars: Record<string, string>;
-  binds: string[];
-  workingDir: string;
-}
+export type ExecOptions = {
+  /** Written to the command's standard input. */
+  input?: string;
+  env?: Record<string, string>;
+};
 
-export interface WatchInput {
-  serviceName: string;
-  servicePath: string;
-}
+export type ExecResult = { stdout: string; stderr: string };
 
-export interface RestartSignal {
+/**
+ * A command in a plugin's settings. Plugins that run users' commands should all
+ * accept this shape. It runs on the host unless `service` or `image` is set, and
+ * setting both is an error.
+ */
+export type TaskSpec = {
+  /**
+   * Run through a shell. A reference is filled in as it is, unquoted, so one whose
+   * value may hold `&` or a password belongs in `env`.
+   */
+  command: string;
+  /**
+   * The working directory, relative to the workspace. Defaults to its root. Can't
+   * be set with `service`.
+   */
+  path?: string | undefined;
+  /**
+   * The name of a service in `lo1.yaml`. The command runs in a new container with
+   * that service's image, mounts and working directory; the service itself isn't
+   * started. It's an error if the service has no image, or if its plugin has a
+   * `beforeStart` that hasn't run yet, since that may write files the image or
+   * mounts need. So a service's own `beforeStart` can't name that service.
+   */
+  service?: string | undefined;
+  /** Run in a new container of this image, with the workspace mounted. */
+  image?: string | undefined;
+  env?: Record<string, string> | undefined;
+};
+
+export type PluginAction<Config = unknown> = {
+  /** One line, shown when a user lists a service's actions. */
+  description: string;
+  /** Whether to restart the services that depend on this one afterwards. */
+  restartsDependents?: boolean;
+  /** `args` is what the user typed after the action's name. */
+  run(context: PrepareContext<Config>, args: string[]): Promise<void>;
+};
+
+export type WatchContext<Config = unknown> = PluginService<Config> & {
+  logger: Logger;
+  /** Aborted when lo1 stops watching this service. */
+  signal: AbortSignal;
+};
+
+export type WatchSignal = {
+  /**
+   * `restart` runs `beforeStart`, replaces the running service, then prepares the
+   * new one. `prepare` only prepares it, and leaves it running.
+   */
+  action: "restart" | "prepare";
+  /** Shown to the user, such as the file that changed. */
   reason: string;
-  changedFiles?: string[];
-}
+};

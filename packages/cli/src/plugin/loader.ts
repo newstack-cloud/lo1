@@ -6,11 +6,8 @@ import { Lo1Error } from "../errors";
 const debug = createLog("plugin");
 
 export class PluginError extends Lo1Error {
-  constructor(
-    message: string,
-    public readonly pluginName?: string,
-  ) {
-    super(message, "PluginError", pluginName ? { plugin: pluginName } : undefined);
+  constructor(message: string) {
+    super(message, "PluginError");
     this.name = "PluginError";
   }
 }
@@ -56,18 +53,7 @@ export async function loadPlugin(
   const factory = mod.default as PluginFactory;
   const plugin = await factory(context);
 
-  const methods = [
-    plugin.contributeCompose && "contributeCompose",
-    plugin.configureContainer && "configureContainer",
-    plugin.provisionInfra && "provisionInfra",
-    plugin.seedData && "seedData",
-  ].filter(Boolean);
-  debug("loadPlugin: name=%s methods=%o", plugin.name, methods);
-
-  if (!plugin.name) {
-    throw new PluginError(`Plugin "${specifier}" factory returned a plugin with no name`);
-  }
-
+  debug("loadPlugin: loaded %s", specifier);
   return plugin;
 }
 
@@ -79,17 +65,8 @@ export async function loadPlugins(
   debug("loadPlugins: %d declared", Object.keys(declarations).length);
   const plugins = new Map<string, Plugin>();
 
-  for (const [key, specifier] of Object.entries(declarations)) {
-    const plugin = await loadPlugin(specifier, context, importFn);
-
-    if (plugin.name !== key) {
-      throw new PluginError(
-        `Plugin "${specifier}" returned name "${plugin.name}" but was declared as "${key}"`,
-        plugin.name,
-      );
-    }
-
-    plugins.set(key, plugin);
+  for (const [type, specifier] of Object.entries(declarations)) {
+    plugins.set(type, await loadPlugin(specifier, context, importFn));
   }
 
   return plugins;

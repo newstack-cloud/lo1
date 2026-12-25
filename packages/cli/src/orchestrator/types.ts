@@ -1,4 +1,4 @@
-import type { Plugin, PluginContext, WorkspaceConfig, ComposeContribution } from "@lo1/sdk";
+import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { DagResult } from "../dag/index";
 import type { ComposeResult } from "../compose/generate";
@@ -34,10 +34,7 @@ export type OrchestratorDeps = {
   ) => Promise<Map<string, Plugin>>;
   buildDag: (config: WorkspaceConfig) => DagResult;
   buildEndpointRegistry: (config: WorkspaceConfig) => EndpointRegistry;
-  generateCompose: (
-    config: WorkspaceConfig,
-    contributions?: ComposeContribution[],
-  ) => ComposeResult;
+  generateCompose: (config: WorkspaceConfig) => ComposeResult;
   writeComposeFile: (yaml: string, workspaceDir?: string) => Promise<string>;
   generateCaddyfile: (config: WorkspaceConfig) => CaddyfileResult;
   writeProxyDockerfile: (config: WorkspaceConfig, workspaceDir?: string) => Promise<string | null>;
@@ -53,8 +50,6 @@ export type OrchestratorDeps = {
   ) => ComposeLogsHandle;
   discoverExtraComposeServices: (path: string, workspaceDir?: string) => Promise<string[]>;
   composeDown: (options: ComposeExecOptions & { clean?: boolean }) => Promise<void>;
-  /** Creates the workspace network when no compose service will create it. */
-  ensureNetwork: (projectName: string, networkKey: string) => Promise<void>;
   composePs: (options: ComposeExecOptions) => Promise<ComposeServiceStatus[]>;
   startService: (options: StartServiceOptions) => Promise<ServiceHandle>;
   executeHook: (
@@ -90,8 +85,8 @@ export type PhaseTiming = { name: string; ms: number };
 
 /**
  * How long `lo1 up` took. Phases are "infrastructure" (when there is any),
- * "setup" (postInfrastructure hook and plugin provisioning/seeding, when
- * there are any) and "services" (every layer, init tasks included).
+ * "setup" (the postInfrastructure hook, when there is one) and "services" (every
+ * layer, init tasks included).
  */
 export type StartTimings = { totalMs: number; phases: PhaseTiming[] };
 
@@ -122,6 +117,7 @@ export type StopOptions = {
 };
 
 export type ServiceState = {
+  /** `container` is only found in state written by lo1 0.5 and earlier. */
   runner: "process" | "container" | "compose";
   pid?: number;
   containerId?: string;
@@ -139,7 +135,7 @@ export type WorkspaceState = {
   modeOverride?: "dev" | "container";
   /** False while `lo1 up` is still starting; true once every service is ready. */
   ready?: boolean;
-  /** The infrastructure services lo1 started (plugins, extraCompose, proxy). */
+  /** The infrastructure services lo1 started (the proxy and extraCompose). */
   infraServices?: string[];
   /** Infrastructure init tasks, which are done once they exit 0. */
   infraInitTasks?: string[];
