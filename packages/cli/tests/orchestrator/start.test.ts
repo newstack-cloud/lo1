@@ -1,5 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
-import { startWorkspace, OrchestratorError } from "../../src/orchestrator/start";
+import { createLogger, startWorkspace, OrchestratorError } from "../../src/orchestrator/start";
 import type { OrchestratorDeps, OrchestratorEvent, WorkspaceState } from "../../src/orchestrator/types";
 import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
 
@@ -668,5 +668,22 @@ describe("startWorkspace", () => {
 
     await expect(startWorkspace({}, deps)).rejects.toThrow("svcB failed");
     expect(stopMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("createLogger", () => {
+  it("should put a message's arguments in the event", () => {
+    const events: OrchestratorEvent[] = [];
+    const logger = createLogger((event) => events.push(event));
+
+    logger.info("loaded %d files from", 2, "seed");
+    logger.warn("100% full");
+    logger.error("failed:", new Error("offline").message);
+
+    expect(events).toEqual([
+      { kind: "phase", phase: "loaded 2 files from seed" },
+      { kind: "error", message: "100% full" },
+      { kind: "error", message: "failed: offline" },
+    ]);
   });
 });
