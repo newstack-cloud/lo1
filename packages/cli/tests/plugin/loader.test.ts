@@ -1,11 +1,6 @@
 import { describe, it, expect, mock } from "bun:test";
-import {
-  resolveSpecifier,
-  loadPlugin,
-  loadPlugins,
-  PluginError,
-  type ImportFn,
-} from "../../src/plugin/loader";
+import { loadPlugin, loadPlugins, PluginError, type ImportFn } from "../../src/plugin/loader";
+import { PackageNotFoundError } from "../../src/plugin/import";
 import type { Plugin, PluginContext } from "@lo1/sdk";
 
 const context: PluginContext = {
@@ -26,28 +21,6 @@ const makePlugin = (): Plugin => ({
 
 const makeImportFn = (factory: unknown): ImportFn =>
   mock<ImportFn>(() => Promise.resolve({ default: factory }));
-
-describe("resolveSpecifier", () => {
-  it("should resolve relative path with workspaceDir", () => {
-    const result = resolveSpecifier("./plugins/custom", "/workspace");
-
-    expect(result).toBe("/workspace/plugins/custom");
-  });
-
-  it("should resolve dot-dot relative path with workspaceDir", () => {
-    const result = resolveSpecifier("../shared/plugin", "/workspace/project");
-
-    expect(result).toBe("/workspace/shared/plugin");
-  });
-
-  it("should pass npm package specifiers through unchanged", () => {
-    expect(resolveSpecifier("@acme/lo1-plugin-custom", "/workspace")).toBe("@acme/lo1-plugin-custom");
-  });
-
-  it("should resolve absolute paths unchanged", () => {
-    expect(resolveSpecifier("/absolute/path/plugin", "/workspace")).toBe("/absolute/path/plugin");
-  });
-});
 
 describe("loadPlugin", () => {
   it("should call factory with correct PluginContext", async () => {
@@ -73,6 +46,53 @@ describe("loadPlugin", () => {
 
     await expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(PluginError);
     await expect(loadPlugin("@lo1/missing", context, importFn)).rejects.toThrow(/Failed to import/);
+  });
+
+  it("should show how to install a plugin that's missing", async () => {
+    const importFn = mock<ImportFn>(() => Promise.reject(new PackageNotFoundError("@acme/box")));
+
+    const load = loadPlugin("@acme/box", context, importFn);
+
+    await expect(load).rejects.toThrow("npm install -D @acme/box");
+    await expect(load).rejects.toThrow("npm install -g @acme/box");
+  });
+
+  it("should say how to write a path that's missing its ./", async () => {
+    const importFn = mock<ImportFn>(() => Promise.reject(new PackageNotFoundError("plugins")));
+
+    const error = await loadPlugin("plugins/box.ts", context, importFn).catch((err) => err);
+
+    expect(error.message).toContain('start its path with "./"');
+    expect(error.message).not.toContain("npm install");
+  });
+
+  it("should explain TypeScript that Node can't run", async () => {
+    const err = Object.assign(new SyntaxError("TypeScript enum is not supported"), {
+      code: "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
+    });
+    const importFn = mock<ImportFn>(() => Promise.reject(err));
+
+    await expect(loadPlugin("./box.ts", context, importFn)).rejects.toThrow(
+      /Failed to import plugin ".\/box.ts".*such as enums/s,
+    );
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("no licence file");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("no licence file"))],
+  ])("should name the plugin when its factory %s", async (_case, factory) => {
+    const importFn = makeImportFn(factory);
+
+    const load = loadPlugin("@acme/box", context, importFn);
+
+    await expect(load).rejects.toThrow(PluginError);
+    await expect(load).rejects.toThrow(/@acme\/box.*no licence file/);
+    await expect(load).rejects.toHaveProperty("cause.message", "no licence file");
   });
 
   it("should throw PluginError when no default export", async () => {
@@ -188,5 +208,14 @@ describe("loadPlugins", () => {
     expect([...result.keys()]).toEqual(["alpha", "beta"]);
     expect(result.get("alpha")).toBe(plugins["@acme/a"]);
     expect(result.get("beta")).toBe(plugins["@acme/b"]);
+  });
+
+  it("should refuse a plugin declared under the name of a built-in type", async () => {
+    const importFn = makeImportFn(() => makePlugin());
+
+    await expect(loadPlugins({ service: "@acme/a" }, context, importFn)).rejects.toThrow(
+      'Plugin "@acme/a" is declared for the type "service", which is built into lo1',
+    );
+    expect(importFn).not.toHaveBeenCalled();
   });
 });

@@ -3,8 +3,8 @@ import { join, resolve } from "node:path";
 import type { PluginService, WorkspaceConfig } from "@lo1/sdk";
 
 /**
- * Describes a service to the plugin that provides its type. Its settings are
- * passed on as written; the plugin's schema isn't applied yet.
+ * Describes a service to the plugin that provides its type. Its settings are passed
+ * on as they are, so give it a config from `resolvePluginSettings`.
  */
 export function toPluginService(
   name: string,

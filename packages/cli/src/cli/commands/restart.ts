@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { Command } from "commander";
 import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../../config/loader";
@@ -7,8 +8,9 @@ import { executeHook } from "../../hooks/executor";
 import { appendLog } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import { loadPlugins } from "../../plugin/loader";
+import { resolvePluginSettings } from "../../plugin/settings";
 import { restartService } from "../../orchestrator/restart";
-import { startService, BUILTIN_TYPES } from "../../orchestrator/service";
+import { startService } from "../../orchestrator/service";
 import { applyModeOverride, buildServiceState, createLogger } from "../../orchestrator/start";
 import { readState, writeState } from "../../orchestrator/state";
 import { hydrateHandles } from "../../orchestrator/stop";
@@ -34,19 +36,24 @@ export function validateRestartTargets(names: string[], config: WorkspaceConfig)
   }
 }
 
-async function loadNeededPlugins(
+/**
+ * Loads the plugins the named services need, and checks those services' settings.
+ * A problem with another service's plugin or settings doesn't stop these from restarting.
+ */
+export async function loadNeededPlugins(
   names: string[],
   config: WorkspaceConfig,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
-): Promise<Map<string, Plugin>> {
-  const needsPlugins = names.some((name) => !BUILTIN_TYPES.has(config.services[name].type));
-  if (!needsPlugins) return new Map();
-  return loadPlugins(config.plugins ?? {}, {
+): Promise<{ config: WorkspaceConfig; plugins: Map<string, Plugin> }> {
+  const types = new Set(names.map((name) => config.services[name].type));
+  const needed = Object.entries(config.plugins ?? {}).filter(([type]) => types.has(type));
+  const plugins = await loadPlugins(Object.fromEntries(needed), {
     workspaceDir,
     workspaceName: config.name,
     logger: createLogger(emit),
   });
+  return { config: await resolvePluginSettings(config, plugins, workspaceDir, names), plugins };
 }
 
 function createRestartEventHandler(workspaceDir: string): (event: OrchestratorEvent) => void {
@@ -68,6 +75,25 @@ async function requireRunningWorkspace(workspaceDir: string): Promise<WorkspaceS
     throw new RestartError("No running workspace found. Start one with lo1 up.", "NoWorkspace");
   }
   return state;
+}
+
+/**
+ * Checks that a restart can still go ahead once its plugins have loaded, which can take a
+ * while. `lo1 up` and `lo1 down` don't wait for a restart, so either can change the run.
+ */
+export async function assertCanRestart(
+  state: WorkspaceState,
+  workspaceDir: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const current = await requireRunningWorkspace(workspaceDir);
+  if (signal.aborted) throw new RestartError("Restart interrupted. Nothing was restarted.");
+  if (!isDeepStrictEqual(current, state)) {
+    throw new RestartError(
+      "Another lo1 command changed this workspace while the plugins were loading. " +
+        "Nothing was restarted. Run lo1 restart again.",
+    );
+  }
 }
 
 export const restartCommand = new Command("restart")
@@ -97,11 +123,12 @@ async function restartServices(
   validateRestartTargets(names, config);
 
   const emit = createRestartEventHandler(workspaceDir);
+  const loaded = await loadNeededPlugins(names, config, workspaceDir, emit);
+  await assertCanRestart(state, workspaceDir, signal);
   const ctx = {
-    config,
+    ...loaded,
     workspaceDir,
     registry: buildEndpointRegistry(config),
-    plugins: await loadNeededPlugins(names, config, workspaceDir, emit),
     pluginEnvVars: state.pluginEnvVars ?? {},
     compose: { projectName: state.projectName, fileArgs: state.fileArgs, cwd: workspaceDir },
     detached: true,

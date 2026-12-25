@@ -9,6 +9,7 @@ import {
   recordedHandle,
   recordReplacement,
   startWatching,
+  teardown,
 } from "../../src/cli/commands/up";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
 import { readState, writeState } from "../../src/orchestrator/state";
@@ -149,6 +150,33 @@ describe("recordedHandle", () => {
 
     expect(handle).toMatchObject({ serviceName: "api", type: "process", pid: 300 });
     expect(await recordedHandle(dir, "web")).toBeUndefined();
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe("teardown", () => {
+  it("should leave the previous run alone when the new config never loaded", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-up-"));
+    const previous = {
+      workspaceName: "shop",
+      projectName: "lo1-teardown-test",
+      fileArgs: [],
+      workspaceDir: dir,
+      services: {},
+    };
+    await writeState(previous, dir);
+    const events: OrchestratorEvent[] = [];
+
+    await teardown({
+      workspaceDir: dir,
+      loaded: false,
+      skipTeardown: false,
+      clean: false,
+      onEvent: (e) => events.push(e),
+    });
+
+    expect(await readState(dir)).toEqual(previous);
+    expect(events).toEqual([]);
     await rm(dir, { recursive: true, force: true });
   });
 });

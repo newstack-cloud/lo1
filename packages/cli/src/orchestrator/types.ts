@@ -68,6 +68,8 @@ export type OrchestratorDeps = {
   removeState: (workspaceDir?: string) => Promise<void>;
   /** Returns the ports the workspace needs that something else is already using. */
   findPortConflicts: (config: WorkspaceConfig) => Promise<PortClaim[]>;
+  /** Clears the logs of the previous run. */
+  initLogDir: (workspaceDir: string) => Promise<void>;
 };
 
 export type StartOptions = {
@@ -79,6 +81,11 @@ export type StartOptions = {
   detached?: boolean;
   signal?: AbortSignal;
   onEvent?: (event: OrchestratorEvent) => void;
+  /**
+   * Called once the new config is loaded, just before any previous run is stopped. A start
+   * that fails before this leaves that run as it was.
+   */
+  onLoaded?: () => void;
 };
 
 export type PhaseTiming = { name: string; ms: number };

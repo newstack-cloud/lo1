@@ -21,7 +21,9 @@ import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../prox
 import { generateHostsBlock, applyHosts } from "../hosts/index";
 import { composeUp, composeWait, composeLogs, type ComposeLogLine } from "../runner/compose";
 import { loadPlugins } from "../plugin/loader";
+import { resolvePluginSettings } from "../plugin/settings";
 import { executeHook } from "../hooks/executor";
+import { initLogDir } from "../logs/writer";
 import { trustCaddyCa as defaultTrustCaddyCa } from "../tls/setup";
 import { getAcmeConfig, verifyAcmeEnv, writeProxyDockerfile } from "../tls/acme";
 import { startService as defaultStartService, BUILTIN_TYPES } from "./service";
@@ -105,14 +107,18 @@ function createDefaultDeps(): OrchestratorDeps {
     writeState: defaultWriteState,
     removeState: (dir) => import("./state").then((m) => m.removeState(dir)),
     findPortConflicts: (config) => findPortConflicts(config),
+    initLogDir,
   };
 }
 
-type PrepareResult = {
+type LoadedWorkspace = {
   config: WorkspaceConfig;
   dag: { layers: string[][] };
   registry: EndpointRegistry;
   plugins: Map<string, Plugin>;
+};
+
+type GeneratedFiles = {
   composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
   infraInitTasks: string[];
   caddyResult: CaddyfileResult;
@@ -128,10 +134,21 @@ export async function startWorkspace(
   const workspaceDir = options.workspaceDir ?? ".";
   const timer = createPhaseTimer();
 
-  await cleanupStaleWorkspace(deps, workspaceDir, emit);
+  // Before the previous run is stopped, so that a mistake found here leaves it running.
+  const loaded = await loadWorkspace(deps, options, workspaceDir, emit);
+  const { config, dag, registry, plugins } = loaded;
+  checkAborted(options.signal);
+  options.onLoaded?.();
 
-  const prepared = await prepareWorkspaceConfig(deps, options, workspaceDir, emit);
-  const { config, dag, registry, plugins, composeResult, infraInitTasks, caddyResult } = prepared;
+  await cleanupStaleWorkspace(deps, workspaceDir, emit);
+  await deps.initLogDir(workspaceDir);
+
+  // Checked once the previous run has stopped, since it may hold the same ports.
+  const conflicts = await deps.findPortConflicts(config);
+  if (conflicts.length > 0) throw new PortConflictError(conflicts);
+
+  const generated = await generateFiles(deps, config, workspaceDir, emit);
+  const { composeResult, infraInitTasks, caddyResult } = generated;
 
   checkAborted(options.signal);
 
@@ -271,19 +288,19 @@ async function cleanupStaleWorkspace(
   await deps.removeState(workspaceDir);
 }
 
-async function prepareWorkspaceConfig(
+/** Loads the config and its plugins, and checks them, without changing anything that's running. */
+async function loadWorkspace(
   deps: OrchestratorDeps,
   options: StartOptions,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
-): Promise<PrepareResult> {
+): Promise<LoadedWorkspace> {
   emit({ kind: "phase", phase: "Loading config" });
   let config = await deps.loadConfig(options.configPath);
   config = applyModeOverride(config, options.modeOverride);
   config = applyFilter(config, options.serviceFilter);
-
-  const conflicts = await deps.findPortConflicts(config);
-  if (conflicts.length > 0) throw new PortConflictError(conflicts);
+  const acme = getAcmeConfig(config);
+  if (acme) verifyAcmeEnv(acme);
 
   emit({ kind: "phase", phase: "Building dependency graph" });
   const dag = deps.buildDag(config);
@@ -297,9 +314,19 @@ async function prepareWorkspaceConfig(
   };
   const plugins = await deps.loadPlugins(config.plugins ?? {}, context);
   validatePluginTypes(config, plugins);
+  config = await resolvePluginSettings(config, plugins, workspaceDir);
+  return { config, dag, registry, plugins };
+}
 
+/** Writes the proxy, compose and hosts files for the new run. */
+async function generateFiles(
+  deps: OrchestratorDeps,
+  config: WorkspaceConfig,
+  workspaceDir: string,
+  emit: (event: OrchestratorEvent) => void,
+): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
-  await prepareTls(deps, config, workspaceDir);
+  if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
   const composeResult = deps.generateCompose(config);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
   await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars);
@@ -317,23 +344,7 @@ async function prepareWorkspaceConfig(
   const hostsBlock = deps.generateHostsBlock(caddyResult.domains);
   if (hostsBlock) await deps.applyHosts(hostsBlock);
 
-  return { config, dag, registry, plugins, composeResult, infraInitTasks, caddyResult };
-}
-
-/**
- * Validates TLS prerequisites and writes the proxy Dockerfile before anything
- * is generated, so a missing DNS credential fails before containers start.
- */
-async function prepareTls(
-  deps: OrchestratorDeps,
-  config: WorkspaceConfig,
-  workspaceDir: string,
-): Promise<void> {
-  const acme = getAcmeConfig(config);
-  if (!acme) return;
-
-  verifyAcmeEnv(acme);
-  await deps.writeProxyDockerfile(config, workspaceDir);
+  return { composeResult, infraInitTasks, caddyResult };
 }
 
 /**
@@ -342,7 +353,7 @@ async function prepareTls(
  */
 async function startInfrastructure(
   deps: OrchestratorDeps,
-  composeResult: PrepareResult["composeResult"],
+  composeResult: GeneratedFiles["composeResult"],
   infraInitTasks: string[],
   workspaceDir: string,
   options: StartOptions,
