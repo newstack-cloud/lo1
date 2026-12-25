@@ -88,6 +88,92 @@ describe("loadPlugin", () => {
     await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(PluginError);
     await expect(loadPlugin("@lo1/bad", context, importFn)).rejects.toThrow(/not a function/);
   });
+
+  it("should refuse a plugin that doesn't declare an API version, saying what to do", async () => {
+    const importFn = makeImportFn(() => ({ name: "old", contributeCompose: () => {} }));
+
+    const load = loadPlugin("@acme/old", context, importFn);
+
+    await expect(load).rejects.toThrow(PluginError);
+    await expect(load).rejects.toThrow(/"@acme\/old" doesn't say which plugin API.*Update the plugin/);
+  });
+
+  it("should refuse a plugin written for a newer API version", async () => {
+    const importFn = makeImportFn(() => ({ ...makePlugin(), api: 2 }));
+
+    await expect(loadPlugin("@acme/new", context, importFn)).rejects.toThrow(
+      /uses plugin API 2, and this version of lo1 supports API 1\. Update lo1/,
+    );
+  });
+
+  it("should tell the user to update a plugin whose API version isn't one lo1 knows", async () => {
+    const importFn = makeImportFn(() => ({ ...makePlugin(), api: "1" }));
+
+    await expect(loadPlugin("@acme/odd", context, importFn)).rejects.toThrow(/Update the plugin/);
+  });
+
+  it("should refuse a plugin with no plan function", async () => {
+    const importFn = makeImportFn(() => ({ api: 1 }));
+
+    await expect(loadPlugin("@acme/bad", context, importFn)).rejects.toThrow(
+      /"@acme\/bad" has no plan\(\) function/,
+    );
+  });
+
+  it("should refuse a plugin with members it doesn't know, naming them", async () => {
+    const importFn = makeImportFn(() => ({ ...makePlugin(), teardown: () => {}, extra: 1 }));
+
+    const load = loadPlugin("@acme/new", context, importFn);
+
+    await expect(load).rejects.toThrow(PluginError);
+    await expect(load).rejects.toThrow(/doesn't know: teardown, extra\. Update lo1/);
+  });
+
+  it("should accept a plugin written as a class, and refuse its unknown methods", async () => {
+    class Known {
+      api = 1;
+      plan() {}
+      watch() {}
+    }
+    class Unknown extends Known {
+      teardown() {}
+    }
+
+    const known = await loadPlugin("@acme/class", context, makeImportFn(() => new Known()));
+
+    expect(known).toBeInstanceOf(Known);
+    await expect(
+      loadPlugin("@acme/class", context, makeImportFn(() => new Unknown())),
+    ).rejects.toThrow(/doesn't know: teardown\./);
+  });
+
+  it("should accept a module's exports as the plugin", async () => {
+    const compiled = { ...makePlugin(), default: () => {}, "module.exports": {} };
+    Object.defineProperty(compiled, "__esModule", { value: true });
+
+    expect(await loadPlugin("@acme/cjs", context, makeImportFn(() => compiled))).toBe(compiled);
+  });
+
+  it("should accept a plugin that uses every member of the API", async () => {
+    const plugin: Required<Plugin> = {
+      ...makePlugin(),
+      config: { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } },
+      beforeStart: async () => {},
+      prepare: async () => {},
+      actions: {},
+      watch: async function* () {},
+    };
+
+    expect(await loadPlugin("@acme/full", context, makeImportFn(() => plugin))).toBe(plugin);
+  });
+
+  it("should refuse a factory that returns nothing", async () => {
+    const importFn = makeImportFn(() => undefined);
+
+    await expect(loadPlugin("@acme/bad", context, importFn)).rejects.toThrow(
+      /did not return a plugin/,
+    );
+  });
 });
 
 describe("loadPlugins", () => {
