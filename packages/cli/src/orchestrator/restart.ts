@@ -3,7 +3,7 @@ import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
 import type { EndpointRegistry } from "../discovery/registry";
 import { createLog } from "../debug";
 import { runServicePreStop } from "./stop";
-import type { ComposeContext, ServiceHandle } from "./service";
+import { selectRunner, type ComposeContext, type ServiceHandle } from "./service";
 import type { OrchestratorDeps, OrchestratorEvent } from "./types";
 
 const debug = createLog("orchestrator:restart");
@@ -34,6 +34,8 @@ export async function restartService(
 ): Promise<ServiceHandle> {
   const serviceConfig = ctx.config.services[name];
   debug("restartService: %s (init task: %s)", name, serviceConfig.initTask);
+  // Checked first, so a service that can't be started again is left running.
+  selectRunner(name, serviceConfig);
 
   if (current?.running && !serviceConfig.initTask) {
     ctx.emit({ kind: "service", service: name, status: "stopping" });
