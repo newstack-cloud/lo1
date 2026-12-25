@@ -25,9 +25,9 @@ export type PluginFactory<Config = unknown> = (
  * Provides a service type. The key a plugin is declared under in `lo1.yaml` is
  * the `type` its services use.
  *
- * lo1 first calls `plan` for every service. Then, in dependency order, it calls
- * each one's `beforeStart`, starts it, waits for it to be healthy and calls
- * `prepare`. Services that depend on it start after that.
+ * lo1 first calls `plan` for every service that isn't skipped. Then, in dependency
+ * order, it calls each one's `beforeStart`, starts it, waits for it to be healthy
+ * and calls `prepare`. Services that depend on it start after that.
  *
  * lo1 refuses a plugin that has any other member, so that an older lo1 never
  * silently ignores one added later. Keep a plugin's own state in its factory.
