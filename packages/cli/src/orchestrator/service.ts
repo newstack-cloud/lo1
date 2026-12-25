@@ -130,9 +130,13 @@ export async function startService(
   return started.handle;
 }
 
-function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
+/** How lo1 runs a service. Throws if this version can't run it. */
+export function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
   const isBuiltin = BUILTIN_TYPES.has(serviceConfig.type);
-  if (isBuiltin && serviceConfig.mode === "dev") return "process";
+  if (isBuiltin && serviceConfig.mode === "dev") {
+    if (serviceConfig.command) return "process";
+    throw new ServiceStartError(`Service "${serviceName}" is in dev mode but has no command`);
+  }
 
   const hasContainerSource = Boolean(serviceConfig.containerImage || serviceConfig.compose);
   if (serviceConfig.mode === "container" && hasContainerSource) return "compose";

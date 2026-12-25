@@ -25,6 +25,13 @@ export type WatchOptions = {
   recordedHandle?: (name: string) => Promise<ServiceHandle | undefined>;
 };
 
+type Watcher = { controller: AbortController; iterator?: AsyncIterator<WatchSignal> };
+
+async function closeWatcher({ controller, iterator }: Watcher): Promise<void> {
+  controller.abort();
+  await iterator?.return?.();
+}
+
 /** Whether two handles refer to different host processes or containers. */
 function isDifferentInstance(held: ServiceHandle | undefined, recorded: ServiceHandle): boolean {
   if (recorded.type === "process") return recorded.pid !== held?.pid;
@@ -45,15 +52,17 @@ export function watchPluginServices(
   options: WatchOptions = {},
 ): WatchHandle {
   const runExclusive = options.runExclusive ?? ((fn) => fn());
-  const iterators: AsyncIterator<WatchSignal>[] = [];
+  const watchers: Watcher[] = [];
   const inFlight = new Set<Promise<void>>();
-  const controller = new AbortController();
   let stopped = false;
 
-  const closeIterators = () => {
+  // An iterator that fails to close mustn't keep lo1 from shutting down.
+  const close = (watcher: Watcher) =>
+    void closeWatcher(watcher).catch((err: unknown) => debug("closing a watcher failed: %s", err));
+
+  const closeAll = () => {
     stopped = true;
-    controller.abort();
-    for (const iterator of iterators) void iterator.return?.();
+    watchers.forEach(close);
   };
 
   try {
@@ -61,28 +70,41 @@ export function watchPluginServices(
       const plugin = ctx.plugins.get(service.type);
       if (service.mode === "skip" || service.initTask || !plugin?.watch) continue;
 
+      const watcher: Watcher = { controller: new AbortController() };
+      watchers.push(watcher);
       const iterable = plugin.watch({
         ...toPluginService(name, ctx.config, ctx.workspaceDir),
         logger: createLogger(ctx.emit),
-        signal: controller.signal,
+        signal: watcher.controller.signal,
       });
-      const iterator = iterable[Symbol.asyncIterator]();
-      iterators.push(iterator);
-      void followSignals(name, iterator);
+      watcher.iterator = iterable[Symbol.asyncIterator]();
+      void follow(name, watcher, watcher.iterator);
     }
   } catch (err) {
     // Don't leave the watchers that did start running behind a failed setup.
-    closeIterators();
+    closeAll();
     throw err;
   }
 
-  async function followSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
+  /** Follows a service's signals until watching stops or its plugin fails. */
+  async function follow(name: string, watcher: Watcher, iterator: AsyncIterator<WatchSignal>) {
     debug("watching %s", name);
+    try {
+      await restartOnSignals(name, iterator);
+    } catch (err) {
+      if (stopped) {
+        // Expected: an iterator may reject with an AbortError when it's told to stop.
+        debug("%s's watcher ended with: %s", name, err);
+        return;
+      }
+      close(watcher);
+      ctx.emit({ kind: "error", message: `Watching "${name}" failed: ${String(err)}` });
+    }
+  }
+
+  async function restartOnSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
     while (!stopped) {
-      const next = await iterator.next().catch((err: unknown) => {
-        ctx.emit({ kind: "error", message: `Watching "${name}" failed: ${String(err)}` });
-        return { done: true as const, value: undefined };
-      });
+      const next = await iterator.next();
       if (next.done || stopped) return;
 
       ctx.emit({ kind: "phase", phase: `Restarting ${name}: ${next.value.reason}` });
@@ -123,7 +145,7 @@ export function watchPluginServices(
 
   return {
     stop: async () => {
-      closeIterators();
+      closeAll();
       await Promise.allSettled([...inFlight]);
     },
   };

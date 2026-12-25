@@ -117,6 +117,30 @@ describe("restartService", () => {
     expect(statuses(events)).toEqual(["starting", "started"]);
   });
 
+  it("should leave a service running when this version can't start it again", async () => {
+    const { ctx } = makeContext({
+      config: { ...config, services: { orders: service({ type: "custom" }) } },
+    });
+    const running = makeHandle("orders", { type: "container" });
+
+    await expect(restartService("orders", running, ctx)).rejects.toThrow(
+      /only run it in container mode/,
+    );
+
+    expect(running.stop).not.toHaveBeenCalled();
+  });
+
+  it("should leave a service running when its command has been removed", async () => {
+    const { ctx } = makeContext({
+      config: { ...config, services: { api: service({ command: undefined }) } },
+    });
+    const running = makeHandle("api");
+
+    await expect(restartService("api", running, ctx)).rejects.toThrow(/has no command/);
+
+    expect(running.stop).not.toHaveBeenCalled();
+  });
+
   it("should rerun an init task without stopping anything and report it completed", async () => {
     const { ctx, events } = makeContext();
 
@@ -370,6 +394,83 @@ describe("watchPluginServices", () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(cleanedUp).toBe(true);
+  });
+
+  it("should stop quietly when a watcher rejects because it was aborted", async () => {
+    let rejected = false;
+    async function* watch({ signal }: { signal: AbortSignal }): AsyncGenerator<WatchSignal> {
+      await new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      ).finally(() => (rejected = true));
+      yield { action: "restart", reason: "never" };
+    }
+    const { ctx, events } = makeContext({ plugins: new Map([["custom", watchingPlugin(watch)]]) });
+
+    await watchPluginServices([], ctx).stop();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(rejected).toBe(true);
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ["throws instead of rejecting", () => { throw new Error("disk gone"); }, "disk gone"],
+    ["yields something that isn't a signal", async () => ({ done: false, value: undefined }), "TypeError"],
+  ])("should report a watcher that %s", async (_case, next, reason) => {
+    const iterable = { [Symbol.asyncIterator]: () => ({ next }) } as AsyncIterable<never>;
+    const { ctx, events } = makeContext({
+      plugins: new Map([["custom", watchingPlugin(() => iterable)]]),
+    });
+
+    const watcher = watchPluginServices([], ctx);
+    await new Promise((r) => setTimeout(r, 0));
+    await watcher.stop();
+
+    expect(events).toEqual([{ kind: "error", message: expect.stringContaining(reason) }]);
+  });
+
+  it("should still close the other watchers when one fails to close", async () => {
+    const closed = mock(() => Promise.resolve({ done: true as const, value: undefined }));
+    const iterables = [
+      () => {
+        throw new Error("stuck");
+      },
+      () => Promise.reject(new Error("stuck")),
+      closed,
+    ].map((close) => ({
+      [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}), return: close }),
+    }));
+    const orders = config.services.orders;
+    const { ctx } = makeContext({
+      config: { ...config, services: { a: orders, b: orders, c: orders } },
+      plugins: new Map([["custom", watchingPlugin(() => iterables.shift()!)]]),
+    });
+
+    await watchPluginServices([], ctx).stop();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it("should release a watcher that fails, and report it", async () => {
+    let watched: AbortSignal | undefined;
+    const failing = {
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error("disk gone")) }),
+    };
+    const plugin = watchingPlugin((context) => {
+      watched = context.signal;
+      return failing;
+    });
+    const { ctx, events } = makeContext({ plugins: new Map([["custom", plugin]]) });
+
+    const watcher = watchPluginServices([], ctx);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(watched?.aborted).toBe(true);
+    expect(events).toEqual([
+      { kind: "error", message: 'Watching "orders" failed: Error: disk gone' },
+    ]);
+    await watcher.stop();
   });
 
   it("should ignore a plugin that has nothing to watch", () => {
