@@ -109,4 +109,34 @@ describe("workspaceSchema", () => {
       expect(result.data.services.migrator.initTask).toBe(true);
     }
   });
+
+  test("defaults a service's path to the workspace root", () => {
+    const config = { version: "1", name: "my-project", services: { db: { type: "postgres" } } };
+
+    expect(workspaceSchema.parse(config).services.db.path).toBe(".");
+  });
+
+  test("accepts plugin settings as an object or a module's path", () => {
+    const config = {
+      version: "1",
+      name: "my-project",
+      services: {
+        db: { type: "postgres", plugin: { databases: ["shop"] } },
+        aws: { type: "aws", plugin: "./aws.config.ts" },
+      },
+    };
+
+    const { services } = workspaceSchema.parse(config);
+
+    expect(services.db.plugin).toEqual({ databases: ["shop"] });
+    expect(services.aws.plugin).toBe("./aws.config.ts");
+  });
+
+  test("says what plugin settings can be when they're something else", () => {
+    const services = { db: { type: "postgres", plugin: ["shop"] } };
+
+    const result = workspaceSchema.safeParse({ version: "1", name: "my-project", services });
+
+    expect(result.error?.issues[0].message).toContain("Expected the plugin's settings");
+  });
 });
