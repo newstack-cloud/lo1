@@ -3,7 +3,7 @@ import { load as parseYaml, dump as toYaml } from "js-yaml";
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { WorkspaceConfig, ComposeContribution } from "@lo1/sdk";
+import type { WorkspaceConfig } from "@lo1/sdk";
 import {
   generateCompose,
   discoverExtraComposeServices,
@@ -128,29 +128,6 @@ describe("generateCompose", () => {
     const doc = parseResult(result.yaml);
 
     expect(doc.services[proxyServiceId("test-ws")].ports).toContain("443:443");
-  });
-
-  it("should merge plugin compose contributions", () => {
-    const config = makeConfig({ api: { mode: "dev", port: 3000 } });
-    const contributions: ComposeContribution[] = [
-      {
-        services: {
-          dynamodb: {
-            image: "amazon/dynamodb-local:latest",
-            ports: ["8000:8000"],
-          },
-        },
-        envVars: { DYNAMODB_ENDPOINT: "http://dynamodb:8000" },
-      },
-    ];
-
-    const result = generateCompose(config, contributions);
-    const doc = parseResult(result.yaml);
-
-    expect(doc.services.dynamodb).toBeDefined();
-    expect(doc.services.dynamodb.image).toBe("amazon/dynamodb-local:latest");
-    expect(doc.services.dynamodb.networks).toEqual([networkId("test-ws")]);
-    expect(result.pluginEnvVars.DYNAMODB_ENDPOINT).toBe("http://dynamodb:8000");
   });
 
   it("should collect file args from service compose overrides and extraCompose string", () => {
@@ -282,22 +259,6 @@ describe("generateCompose", () => {
     expect(result.infraServices).toContain(proxyServiceId("test-ws"));
     expect(result.appServices).toContain("api");
     expect(result.infraServices).not.toContain("api");
-  });
-
-  it("should categorize plugin contributions as infra services", () => {
-    const config = makeConfig({ api: { mode: "dev", port: 3000 } });
-    const contributions: ComposeContribution[] = [
-      {
-        services: { dynamodb: { image: "amazon/dynamodb-local:latest", ports: ["8000:8000"] } },
-        envVars: {},
-      },
-    ];
-
-    const result = generateCompose(config, contributions);
-
-    expect(result.infraServices).toContain("dynamodb");
-    expect(result.infraServices).toContain(proxyServiceId("test-ws"));
-    expect(result.appServices).toEqual([]);
   });
 
   it("should categorize compose-file services as app services", () => {

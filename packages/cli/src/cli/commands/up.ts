@@ -180,9 +180,9 @@ export async function recordReplacement(
 }
 
 /**
- * Follows plugins' watchForChanges() in a foreground `lo1 up`. The workspace
- * is already up when this runs, so a watcher that fails to start is reported
- * and the workspace keeps running without it.
+ * Follows plugins' watch() in a foreground `lo1 up`. The workspace is already up
+ * when this runs, so if a watcher fails to start, that's reported and the
+ * workspace keeps running without any watching.
  */
 export function startWatching(
   result: Awaited<ReturnType<typeof startWorkspace>>,

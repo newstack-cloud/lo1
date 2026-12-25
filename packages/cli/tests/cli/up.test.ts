@@ -170,8 +170,7 @@ describe("startWatching", () => {
         [
           "broken",
           {
-            name: "broken",
-            watchForChanges: () => {
+            watch: () => {
               throw new Error("no watcher");
             },
           },

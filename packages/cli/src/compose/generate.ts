@@ -2,12 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve, isAbsolute } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
-import type {
-  WorkspaceConfig,
-  ComposeContribution,
-  ComposeServiceDef,
-  ServiceConfig,
-} from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
@@ -43,7 +38,11 @@ export type ComposeResult = {
   appServices: string[];
 };
 
-type ComposeDocService = ComposeServiceDef & {
+type ComposeDocService = {
+  image: string;
+  ports?: string[];
+  environment?: Record<string, string>;
+  volumes?: string[];
   container_name?: string;
   networks?: string[];
   restart?: string;
@@ -58,10 +57,7 @@ type ComposeDocument = {
   volumes: Record<string, Record<string, never>>;
 };
 
-export function generateCompose(
-  config: WorkspaceConfig,
-  contributions?: ComposeContribution[],
-): ComposeResult {
+export function generateCompose(config: WorkspaceConfig): ComposeResult {
   const projectName = projectId(config.name);
   debug("generateCompose: project=%s", projectName);
 
@@ -72,11 +68,8 @@ export function generateCompose(
     volumes: {},
   };
 
-  const { envVars: pluginEnvVars, serviceNames: infraServices } = mergeContributions(
-    doc,
-    config.name,
-    contributions,
-  );
+  const pluginEnvVars: Record<string, string> = {};
+  const infraServices: string[] = [];
 
   const appServices = addContainerServices(doc, config, containerEnvBuilder(config, pluginEnvVars));
 
@@ -183,27 +176,6 @@ function addContainerServices(
   }
 
   return names;
-}
-
-function mergeContributions(
-  doc: ComposeDocument,
-  workspaceName: string,
-  contributions?: ComposeContribution[],
-): { envVars: Record<string, string>; serviceNames: string[] } {
-  const envVars: Record<string, string> = {};
-  const serviceNames: string[] = [];
-  if (!contributions) return { envVars, serviceNames };
-
-  const netId = networkId(workspaceName);
-  for (const contribution of contributions) {
-    for (const [name, svc] of Object.entries(contribution.services)) {
-      doc.services[name] = { ...svc, networks: [netId] };
-      serviceNames.push(name);
-    }
-    Object.assign(envVars, contribution.envVars);
-  }
-
-  return { envVars, serviceNames };
 }
 
 function addProxyService(doc: ComposeDocument, config: WorkspaceConfig): void {
@@ -463,7 +435,7 @@ export async function readComposeHelpers(
 /**
  * Reads an extraCompose YAML file and returns the service names defined in it.
  * These are infrastructure-level services (databases, caches, init containers)
- * that need to be started alongside plugin contributions.
+ * that need to be started before any lo1 service.
  */
 export async function discoverExtraComposeServices(
   extraComposePath: string,

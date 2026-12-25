@@ -1,24 +1,20 @@
 import { join, resolve } from "node:path";
-import type { Plugin, WorkspaceConfig, ServiceConfig, ContainerInput } from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { OutputLine } from "../runner/process";
 import type { HookOutput } from "../hooks/executor";
 import { startProcess as defaultStartProcess } from "../runner/process";
-import { startContainer as defaultStartContainer } from "../runner/container";
 import {
   composeUp as defaultComposeUp,
   composeWait as defaultComposeWait,
   composeLogs as defaultComposeLogs,
 } from "../runner/compose";
 import { executeHook as defaultExecuteHook } from "../hooks/executor";
-import {
-  buildServiceEnv as defaultBuildServiceEnv,
-  containerFacingUrl,
-} from "../discovery/registry";
+import { buildServiceEnv as defaultBuildServiceEnv } from "../discovery/registry";
 import { waitForReady as defaultWaitForReady } from "../readiness/probe";
-import { projectId, networkId, readComposeHelpers } from "../compose/generate";
+import { readComposeHelpers } from "../compose/generate";
 import { logDir } from "../logs/writer";
 
 const debug = createLog("orchestrator");
@@ -54,7 +50,6 @@ export type StartServiceOptions = {
   serviceName: string;
   serviceConfig: ServiceConfig;
   config: WorkspaceConfig;
-  plugin: Plugin | undefined;
   registry: EndpointRegistry;
   pluginEnvVars: Record<string, string>;
   workspaceDir: string;
@@ -70,7 +65,6 @@ export type StartServiceOptions = {
 
 export type StartServiceDeps = {
   startProcess: typeof defaultStartProcess;
-  startContainer: typeof defaultStartContainer;
   composeUp: typeof defaultComposeUp;
   composeWait: typeof defaultComposeWait;
   composeLogs: typeof defaultComposeLogs;
@@ -82,7 +76,6 @@ export type StartServiceDeps = {
 
 const defaultDeps: StartServiceDeps = {
   startProcess: defaultStartProcess,
-  startContainer: defaultStartContainer,
   composeUp: defaultComposeUp,
   composeWait: defaultComposeWait,
   composeLogs: defaultComposeLogs,
@@ -94,7 +87,7 @@ const defaultDeps: StartServiceDeps = {
 
 export const BUILTIN_TYPES = new Set(["service", "app"]);
 
-type Runner = "plugin-container" | "process" | "compose";
+type Runner = "process" | "compose";
 
 /** A started service, plus how lo1 learns it exited when it waits on that (init tasks). */
 type StartedRunner = {
@@ -107,7 +100,7 @@ export async function startService(
   deps: StartServiceDeps = defaultDeps,
 ): Promise<ServiceHandle> {
   const { serviceName, serviceConfig } = options;
-  const runner = selectRunner(options);
+  const runner = selectRunner(serviceName, serviceConfig);
   debug("startService: name=%s mode=%s runner=%s", serviceName, serviceConfig.mode, runner);
 
   const env = deps.buildServiceEnv(
@@ -137,20 +130,23 @@ export async function startService(
   return started.handle;
 }
 
-function selectRunner(options: StartServiceOptions): Runner {
-  const { serviceName, serviceConfig, plugin } = options;
-  if (plugin?.configureContainer !== undefined) return "plugin-container";
-
+function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
   const isBuiltin = BUILTIN_TYPES.has(serviceConfig.type);
   if (isBuiltin && serviceConfig.mode === "dev") return "process";
 
   const hasContainerSource = Boolean(serviceConfig.containerImage || serviceConfig.compose);
   if (serviceConfig.mode === "container" && hasContainerSource) return "compose";
 
+  if (!isBuiltin) {
+    throw new ServiceStartError(
+      `Service "${serviceName}" has type "${serviceConfig.type}", which a plugin provides. ` +
+        `This version of lo1 can only run it in container mode, with a containerImage or a compose file`,
+    );
+  }
+
   throw new ServiceStartError(
     `Service "${serviceName}" (type: ${serviceConfig.type}, mode: ${serviceConfig.mode}) ` +
-      `has no valid runner: needs a plugin with configureContainer(), a command for dev mode, ` +
-      `or a containerImage/compose file for container mode`,
+      `has no valid runner: container mode needs a containerImage or a compose file`,
   );
 }
 
@@ -160,7 +156,6 @@ async function startRunner(
   env: Record<string, string>,
   deps: StartServiceDeps,
 ): Promise<StartedRunner> {
-  if (runner === "plugin-container") return startWithContainer(options, env, deps);
   if (runner === "process") return startWithProcess(options, env, deps);
   return { handle: await startWithCompose(options, deps) };
 }
@@ -179,7 +174,7 @@ async function waitForInitTask(started: StartedRunner, options: StartServiceOpti
     throw new ServiceStartError("Startup aborted");
   }
   if (code !== 0) {
-    // Remove a failed init task's container, so the next start can reuse its name.
+    // Clean up anything the failed command left running.
     await started.handle.stop().catch(() => {});
     const reason = code === null ? "failed to run" : `exited with code ${code}`;
     throw new ServiceStartError(`Init task "${options.serviceName}" ${reason}`);
@@ -239,57 +234,6 @@ async function runHookIfDefined(run: HookRun): Promise<void> {
     signal: run.options.signal,
     onOutput: run.options.onHookOutput,
   });
-}
-
-async function startWithContainer(
-  options: StartServiceOptions,
-  env: Record<string, string>,
-  deps: StartServiceDeps,
-): Promise<StartedRunner> {
-  const { serviceName, serviceConfig, plugin, config, registry } = options;
-
-  const endpoints: Record<string, string> = {};
-  for (const [name, ep] of registry.endpoints) {
-    endpoints[name] = containerFacingUrl(ep);
-  }
-
-  const input: ContainerInput = {
-    serviceName,
-    servicePath: resolve(options.workspaceDir, serviceConfig.path),
-    servicePort: String(serviceConfig.port ?? ""),
-    mode: serviceConfig.mode === "skip" ? "dev" : serviceConfig.mode,
-    networkName: `${projectId(config.name)}_${networkId(config.name)}`,
-    endpoints,
-  };
-
-  const containerConfig = await plugin!.configureContainer!(input);
-  // The registry advertises this service at its host port, as for a host
-  // process, so the container must publish it there.
-  const own = registry.endpoints.get(serviceName);
-  const handle = await deps.startContainer({
-    workspaceName: config.name,
-    serviceName,
-    containerConfig,
-    networkName: `${projectId(config.name)}_${networkId(config.name)}`,
-    env,
-    ports: own ? [`${own.hostPort}:${own.port}`] : [],
-    onOutput: options.onOutput,
-  });
-
-  return {
-    handle: {
-      serviceName,
-      type: "container",
-      containerId: handle.containerId,
-      get running() {
-        return handle.running;
-      },
-      stop: (timeout) => handle.stop(timeout),
-      releaseLogs: () => handle.releaseLogs(),
-    },
-    // An init task only counts as done once its container exits with code 0.
-    exited: serviceConfig.initTask ? handle.waitForExit() : undefined,
-  };
 }
 
 function startWithProcess(

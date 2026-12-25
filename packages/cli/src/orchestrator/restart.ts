@@ -50,8 +50,8 @@ export async function restartService(
     current.releaseLogs?.();
     ctx.emit({ kind: "service", service: name, status: "stopped" });
   } else if (current?.type === "container") {
-    // An exited container (or a finished init task's) still holds its name,
-    // which the new container needs; stop() also removes it.
+    // Recorded by lo1 0.5 or earlier, which ran plugin containers outside
+    // Compose. stop() removes it even when it has exited.
     await current.stop();
     current.releaseLogs?.();
   }
@@ -61,7 +61,6 @@ export async function restartService(
     serviceName: name,
     serviceConfig,
     config: ctx.config,
-    plugin: ctx.plugins.get(serviceConfig.type),
     registry: ctx.registry,
     pluginEnvVars: ctx.pluginEnvVars,
     workspaceDir: resolve(ctx.workspaceDir),

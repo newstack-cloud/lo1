@@ -31,10 +31,6 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
   };
 }
 
-function makePlugin(overrides: Partial<Plugin> = {}): Plugin {
-  return { name: "custom", ...overrides };
-}
-
 function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
   const config = makeConfig();
   return {
@@ -84,7 +80,6 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     composeLogs: mock(() => ({ kill: mock(() => {}) })),
     discoverExtraComposeServices: mock(() => Promise.resolve([])),
     composeDown: mock(() => Promise.resolve()),
-    ensureNetwork: mock(() => Promise.resolve()),
     composePs: mock(() => Promise.resolve([])),
     startService: mock((opts) =>
       Promise.resolve({
@@ -187,33 +182,6 @@ describe("startWorkspace", () => {
 
     await expect(startWorkspace({}, deps)).rejects.toThrow(OrchestratorError);
     await expect(startWorkspace({}, deps)).rejects.toThrow("no matching plugin");
-  });
-
-  it("should call contributeCompose on each plugin", async () => {
-    const config = makeConfig({
-      services: {
-        api: { type: "custom", path: "./api", mode: "dev", dependsOn: [], command: "run", initTask: false },
-      },
-      plugins: { custom: "@acme/lo1-plugin-custom" },
-    });
-    const contributeCompose = mock(async () => ({
-      services: {},
-      envVars: {},
-    }));
-    const plugin = makePlugin({ contributeCompose });
-    const deps = makeDeps({
-      loadConfig: mock(() => Promise.resolve(config)),
-      loadPlugins: mock(() => Promise.resolve(new Map([["custom", plugin]]))),
-      buildDag: mock(() => ({
-        layers: [["api"]],
-        order: ["api"],
-        serviceCount: 1,
-      })),
-    });
-
-    await startWorkspace({}, deps);
-
-    expect(contributeCompose).toHaveBeenCalledTimes(1);
   });
 
   it("should generate and write compose file", async () => {
@@ -408,16 +376,6 @@ describe("startWorkspace", () => {
 
     expect(deps.composeUp).not.toHaveBeenCalled();
     expect(deps.composeWait).not.toHaveBeenCalled();
-    // Plugin containers still need the workspace network.
-    expect(deps.ensureNetwork).toHaveBeenCalledWith("lo1-my-platform", "lo1-my-platform-network");
-  });
-
-  it("should leave creating the network to compose when infrastructure starts", async () => {
-    const deps = makeDeps();
-
-    await startWorkspace({}, deps);
-
-    expect(deps.ensureNetwork).not.toHaveBeenCalled();
   });
 
   it("should write initial state after infra and update after services", async () => {

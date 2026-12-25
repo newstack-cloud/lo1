@@ -1,6 +1,7 @@
-import { resolve } from "node:path";
-import type { RestartSignal } from "@lo1/sdk";
+import type { WatchSignal } from "@lo1/sdk";
 import { createLog } from "../debug";
+import { toPluginService } from "../plugin/service";
+import { createLogger } from "./start";
 import { restartService, type RestartContext } from "./restart";
 import type { ServiceHandle } from "./service";
 
@@ -33,11 +34,10 @@ function isDifferentInstance(held: ServiceHandle | undefined, recorded: ServiceH
 }
 
 /**
- * Follows each plugin's watchForChanges() for the services it owns and
- * restarts a service whenever its plugin yields a restart signal. Restarted
- * handles replace the old ones in `handles`, so teardown stops the new ones.
- * Restarts of one service never overlap; a failed restart is reported and
- * watching continues.
+ * Follows each plugin's watch() for the services it owns and restarts a service
+ * on every signal; a `prepare` signal restarts it too, for now. Restarted handles
+ * replace the old ones in `handles`, so teardown stops the new ones. Restarts of
+ * one service never overlap; a failed one is reported and watching continues.
  */
 export function watchPluginServices(
   handles: ServiceHandle[],
@@ -45,23 +45,26 @@ export function watchPluginServices(
   options: WatchOptions = {},
 ): WatchHandle {
   const runExclusive = options.runExclusive ?? ((fn) => fn());
-  const iterators: AsyncIterator<RestartSignal>[] = [];
+  const iterators: AsyncIterator<WatchSignal>[] = [];
   const inFlight = new Set<Promise<void>>();
+  const controller = new AbortController();
   let stopped = false;
 
   const closeIterators = () => {
     stopped = true;
+    controller.abort();
     for (const iterator of iterators) void iterator.return?.();
   };
 
   try {
     for (const [name, service] of Object.entries(ctx.config.services)) {
       const plugin = ctx.plugins.get(service.type);
-      if (service.mode === "skip" || service.initTask || !plugin?.watchForChanges) continue;
+      if (service.mode === "skip" || service.initTask || !plugin?.watch) continue;
 
-      const iterable = plugin.watchForChanges({
-        serviceName: name,
-        servicePath: resolve(ctx.workspaceDir, service.path),
+      const iterable = plugin.watch({
+        ...toPluginService(name, ctx.config, ctx.workspaceDir),
+        logger: createLogger(ctx.emit),
+        signal: controller.signal,
       });
       const iterator = iterable[Symbol.asyncIterator]();
       iterators.push(iterator);
@@ -73,7 +76,7 @@ export function watchPluginServices(
     throw err;
   }
 
-  async function followSignals(name: string, iterator: AsyncIterator<RestartSignal>) {
+  async function followSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
     debug("watching %s", name);
     while (!stopped) {
       const next = await iterator.next().catch((err: unknown) => {
