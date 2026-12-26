@@ -41,7 +41,7 @@ function mountsOf(service: ComposeService) {
   });
 }
 
-describe.skip("a plugin's containers (skipped until lo1 calls plan, and uses it for Compose, discovery, the proxy and port checks)", () => {
+describe("a plugin's containers", () => {
   it("should plan every service before starting any", async () => {
     workspace = await createWorkspace({
       services: {
@@ -173,6 +173,43 @@ describe.skip("a plugin's containers (skipped until lo1 calls plan, and uses it 
     expect(mountsOf(db)[0].source).toBe("/src/$$app/db.conf");
   });
 
+  it("should refuse a container whose name another service has", async () => {
+    await createPlannedWorkspace(
+      {
+        run: {
+          kind: "containers",
+          containers: { main: { image: "db:1" }, ui: { image: "ui:1" } },
+        },
+      },
+      { services: { "db-ui": { type: "service", path: ".", command: "serve" } } },
+    );
+
+    await expect(workspace.up({ withoutRunning: true })).rejects.toThrow(mentions("db-ui"));
+    expect(workspace.journal).toEqual([]);
+  });
+
+  const containers = { main: { image: "db:1" } };
+  it.each([
+    ["a kind of run it doesn't know", { kind: "wasm", module: "db.wasm" }, "wasm"],
+    [
+      "a kind of mount it doesn't know",
+      { kind: "containers", containers: { main: { image: "db:1", mounts: [{ tmpfs: "/t" }] } } },
+      "tmpfs",
+    ],
+    [
+      "a port of a container that isn't in the plan",
+      { kind: "containers", containers, ports: { ui: { container: "admin", port: 80 } } },
+      "admin",
+    ],
+  ])("should refuse %s, naming the service", async (_case, run, problem) => {
+    await createPlannedWorkspace({ run } as ServicePlan);
+
+    await expect(workspace.up({ withoutRunning: true })).rejects.toThrow(mentions("db", problem));
+    expect(workspace.journal).toEqual([]);
+  });
+});
+
+describe.skip("the ports a plugin plans (skipped until lo1 uses them for discovery, the proxy and port checks)", () => {
   // `lo1.yaml` gives `db` no `mode`, so it's `dev`, which means a host process for built-in types.
   // The plan has no outputs, since a `url` output would replace this one.
   it("should give other containers the address of the plan's main port, not lo1.yaml's", async () => {
@@ -210,41 +247,6 @@ describe.skip("a plugin's containers (skipped until lo1 calls plan, and uses it 
     } finally {
       server.close();
     }
-    expect(workspace.journal).toEqual([]);
-  });
-
-  it("should refuse a container whose name another service has", async () => {
-    await createPlannedWorkspace(
-      {
-        run: {
-          kind: "containers",
-          containers: { main: { image: "db:1" }, ui: { image: "ui:1" } },
-        },
-      },
-      { services: { "db-ui": { type: "service", path: ".", command: "serve" } } },
-    );
-
-    await expect(workspace.up({ withoutRunning: true })).rejects.toThrow(mentions("db-ui"));
-    expect(workspace.journal).toEqual([]);
-  });
-
-  const containers = { main: { image: "db:1" } };
-  it.each([
-    ["a kind of run it doesn't know", { kind: "wasm", module: "db.wasm" }, "wasm"],
-    [
-      "a kind of mount it doesn't know",
-      { kind: "containers", containers: { main: { image: "db:1", mounts: [{ tmpfs: "/t" }] } } },
-      "tmpfs",
-    ],
-    [
-      "a port of a container that isn't in the plan",
-      { kind: "containers", containers, ports: { ui: { container: "admin", port: 80 } } },
-      "admin",
-    ],
-  ])("should refuse %s, naming the service", async (_case, run, problem) => {
-    await createPlannedWorkspace({ run } as ServicePlan);
-
-    await expect(workspace.up({ withoutRunning: true })).rejects.toThrow(mentions("db", problem));
     expect(workspace.journal).toEqual([]);
   });
 });

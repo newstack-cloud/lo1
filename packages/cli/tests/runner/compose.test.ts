@@ -1,10 +1,14 @@
-import { describe, it, expect, mock, beforeEach } from "bun:test";
+import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   composeUp,
   removeComposeNetwork,
   composeWait,
   composeLogs,
+  checkComposeYaml,
   composeDown,
   composePs,
   ComposeExecError,
@@ -166,6 +170,71 @@ describe("composeDown", () => {
 
     await expect(composeDown(defaultOptions, execMock)).rejects.toThrow(ComposeExecError);
     await expect(composeDown(defaultOptions, execMock)).rejects.toThrow(/docker compose down failed/);
+  });
+});
+
+describe("checkComposeYaml", () => {
+  let workspaceDir: string;
+  const previousFile = () => join(workspaceDir, ".lo1", "compose.generated.yaml");
+
+  beforeEach(async () => {
+    workspaceDir = await mkdtemp(join(tmpdir(), "lo1-compose-"));
+    await mkdir(join(workspaceDir, ".lo1"));
+    await writeFile(previousFile(), "previous run");
+  });
+
+  /** Only the previous run's file is there, as it was. */
+  const expectNothingChanged = async () => {
+    expect(await readdir(join(workspaceDir, ".lo1"))).toEqual(["compose.generated.yaml"]);
+    expect(await readFile(previousFile(), "utf-8")).toBe("previous run");
+  };
+
+  afterEach(() => rm(workspaceDir, { recursive: true, force: true }));
+
+  const check = (exec: ExecFn) =>
+    checkComposeYaml("services: {}", { projectName: "lo1-shop", workspaceDir }, exec);
+
+  it("should have Compose read the file from the workspace, then remove it", async () => {
+    let content = "";
+    const exec = mock<ExecFn>(async (_cmd, args, options) => {
+      content = await readFile(join(options?.cwd ?? "", args[args.indexOf("-f") + 1]), "utf-8");
+      return { stdout: "", stderr: "" };
+    });
+
+    await check(exec);
+
+    const [cmd, args, options] = exec.mock.calls[0];
+    expect(cmd).toBe("docker");
+    expect(args.slice(-2)).toEqual(["config", "-q"]);
+    expect(args[args.indexOf("-p") + 1]).toBe("lo1-shop");
+    expect(options?.cwd).toBe(workspaceDir);
+    expect(content).toBe("services: {}");
+    await expectNothingChanged();
+  });
+
+  it("should give Compose's reason when it can't read the file, and still remove it", async () => {
+    const failure = Object.assign(new Error("Command failed: docker compose"), {
+      stderr:
+        'time="2026-12-26T10:00:00Z" level=warning msg="The \\"KEY\\" variable is not set."\n' +
+        'time: missing unit in duration "5"\n',
+    });
+
+    const error: Error = await check(() => Promise.reject(failure)).then(
+      () => expect.unreachable(),
+      (err) => err,
+    );
+
+    expect(error).toBeInstanceOf(ComposeExecError);
+    expect(error.message).toBe(
+      'docker compose config failed: time: missing unit in duration "5"',
+    );
+    await expectNothingChanged();
+  });
+
+  it("should say so when docker isn't there", async () => {
+    const missing = Object.assign(new Error("spawn docker ENOENT"), { stderr: "" });
+
+    await expect(check(() => Promise.reject(missing))).rejects.toThrow("spawn docker ENOENT");
   });
 });
 

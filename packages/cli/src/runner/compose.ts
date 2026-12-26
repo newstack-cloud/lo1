@@ -1,5 +1,8 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import type { EventEmitter } from "node:events";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { createLineBuffer } from "../output/line-buffer";
 import { createLog } from "../debug";
@@ -308,6 +311,39 @@ export async function composeDown(
       `docker compose down failed: ${err instanceof Error ? err.message : String(err)}`,
       stderr,
     );
+  }
+}
+
+/** Compose logs warnings, such as for an unset variable, ahead of the error itself. */
+function withoutWarnings(stderr: string): string {
+  const lines = stderr.split("\n").filter((line) => !/^time=.* level=warning /.test(line));
+  return lines.join("\n").trim();
+}
+
+/**
+ * Asks Compose whether it can read a Compose file, without starting anything. The file
+ * is checked under a temporary name, so the one a running workspace uses isn't touched.
+ */
+export async function checkComposeYaml(
+  yaml: string,
+  { projectName, workspaceDir }: { projectName: string; workspaceDir: string },
+  exec: ExecFn = defaultExec,
+): Promise<void> {
+  const file = join(".lo1", `compose.check-${randomUUID()}.yaml`);
+  const path = join(workspaceDir, file);
+  const args = [...buildBaseArgs({ projectName, fileArgs: [file] }), "config", "-q"];
+
+  await mkdir(join(workspaceDir, ".lo1"), { recursive: true });
+  await writeFile(path, yaml, "utf-8");
+  try {
+    await exec("docker", args, { cwd: workspaceDir });
+  } catch (err) {
+    const output = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
+    const stderr = withoutWarnings(output);
+    const reason = stderr || (err instanceof Error ? err.message : String(err));
+    throw new ComposeExecError(`docker compose config failed: ${reason}`, stderr || undefined);
+  } finally {
+    await rm(path, { force: true });
   }
 }
 

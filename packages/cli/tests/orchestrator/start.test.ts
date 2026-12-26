@@ -1,4 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
+import { resolve } from "node:path";
 import { createLogger, startWorkspace, OrchestratorError } from "../../src/orchestrator/start";
 import type { OrchestratorDeps, OrchestratorEvent, WorkspaceState } from "../../src/orchestrator/types";
 import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
@@ -75,6 +76,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     generateHostsBlock: mock(() => "127.0.0.1 api.my-platform.local"),
     applyHosts: mock(() => Promise.resolve()),
     removeHosts: mock(() => Promise.resolve()),
+    checkComposeYaml: mock(() => Promise.resolve()),
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
     composeLogs: mock(() => ({ kill: mock(() => {}) })),
@@ -551,6 +553,21 @@ describe("startWorkspace", () => {
     expect(deps.applyHosts).not.toHaveBeenCalled();
   });
 
+  it("should not ask Compose to check the file when no plugin planned a container", async () => {
+    const config = makeConfig();
+    config.services.api = { ...config.services.api, type: "box" };
+    const box: Plugin = { api: 1, plan: () => ({ run: { kind: "process", command: "serve" } }) };
+    const deps = makeDeps({
+      loadConfig: mock(() => Promise.resolve(config)),
+      loadPlugins: mock(() => Promise.resolve(new Map([["box", box]]))),
+    });
+
+    await startWorkspace({}, deps);
+
+    expect(deps.checkComposeYaml).not.toHaveBeenCalled();
+    expect(deps.composeUp).toHaveBeenCalled();
+  });
+
   it("should clean up stale workspace before starting", async () => {
     const staleState: WorkspaceState = {
       workspaceName: "old-platform",
@@ -641,6 +658,110 @@ describe("startWorkspace", () => {
       await expect(startWorkspace({}, deps)).rejects.toThrow("no such file");
 
       expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when a service's own Compose file can't be read", async () => {
+      const config = makeConfig();
+      config.services.api = { ...config.services.api, mode: "container", compose: "missing.yaml" };
+      const readServices = mock(() => Promise.reject(new Error("no such file")));
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        discoverExtraComposeServices: readServices,
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({ workspaceDir: "/shop" }, deps)).rejects.toThrow("no such file");
+
+      expect(readServices).toHaveBeenCalledWith(
+        resolve("/shop", "services", "api", "missing.yaml"),
+        "/shop",
+      );
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should accept a Compose file given by its absolute path", async () => {
+      const compose = resolve("/elsewhere/compose.yaml");
+      const config = makeConfig();
+      config.services.api = { ...config.services.api, mode: "container", compose };
+      const readServices = mock(() => Promise.reject(new Error("stop here")));
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        discoverExtraComposeServices: readServices,
+      });
+
+      await expect(startWorkspace({ workspaceDir: "/shop" }, deps)).rejects.toThrow("stop here");
+
+      expect(readServices).toHaveBeenCalledWith(compose, "/shop");
+    });
+
+    it("should leave it running when a planned service is in the extraCompose file too", async () => {
+      const config = makeConfig({ extraCompose: "./infra.yaml" });
+      config.services.api = { ...config.services.api, type: "box" };
+      const box: Plugin = {
+        api: 1,
+        plan: () => ({ run: { kind: "containers", containers: { main: { image: "api:1" } } } }),
+      };
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        loadPlugins: mock(() => Promise.resolve(new Map([["box", box]]))),
+        discoverExtraComposeServices: mock(() => Promise.resolve(["api"])),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("one in the extraCompose file");
+
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when a service's Compose file has a planned service too", async () => {
+      const config = makeConfig();
+      config.services.api = { ...config.services.api, type: "box" };
+      config.services.web = { ...config.services.web, mode: "container", compose: "web.yaml" };
+      const box: Plugin = {
+        api: 1,
+        plan: () => ({ run: { kind: "containers", containers: { main: { image: "api:1" } } } }),
+      };
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        loadPlugins: mock(() => Promise.resolve(new Map([["box", box]]))),
+        discoverExtraComposeServices: mock(() => Promise.resolve(["web", "api"])),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow('the Compose file of service "web"');
+
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when Compose can't read what a plugin planned", async () => {
+      const config = makeConfig();
+      config.services.api = { ...config.services.api, type: "box" };
+      const healthcheck = { test: ["CMD", "ready"], interval: "5" };
+      const box: Plugin = {
+        api: 1,
+        plan: () => ({
+          run: { kind: "containers", containers: { main: { image: "api:1", healthcheck } } },
+        }),
+      };
+      const onLoaded = mock(() => {});
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        loadPlugins: mock(() => Promise.resolve(new Map([["box", box]]))),
+        checkComposeYaml: mock(() => Promise.reject(new Error('missing unit in duration "5"'))),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({ workspaceDir: "/shop", onLoaded }, deps)).rejects.toThrow(
+        'planned for "api": missing unit in duration "5"',
+      );
+
+      expect(deps.checkComposeYaml).toHaveBeenCalledWith("version: '3'", {
+        projectName: "lo1-my-platform",
+        workspaceDir: "/shop",
+      });
+      expect(onLoaded).not.toHaveBeenCalled();
+      expect(deps.composeDown).not.toHaveBeenCalled();
+      expect(deps.writeComposeFile).not.toHaveBeenCalled();
     });
 
     it("should leave it running when interrupted while loading", async () => {

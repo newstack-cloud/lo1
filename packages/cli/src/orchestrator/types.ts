@@ -2,6 +2,7 @@ import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { DagResult } from "../dag/index";
 import type { ComposeResult } from "../compose/generate";
+import type { ServicePlans } from "../compose/plan";
 import type { CaddyfileResult } from "../proxy/caddyfile";
 import type { OutputLine } from "../runner/process";
 import type { HookOutput, HookResult } from "../hooks/executor";
@@ -34,7 +35,7 @@ export type OrchestratorDeps = {
   ) => Promise<Map<string, Plugin>>;
   buildDag: (config: WorkspaceConfig) => DagResult;
   buildEndpointRegistry: (config: WorkspaceConfig) => EndpointRegistry;
-  generateCompose: (config: WorkspaceConfig) => ComposeResult;
+  generateCompose: (config: WorkspaceConfig, plans: ServicePlans) => ComposeResult;
   writeComposeFile: (yaml: string, workspaceDir?: string) => Promise<string>;
   generateCaddyfile: (config: WorkspaceConfig) => CaddyfileResult;
   writeProxyDockerfile: (config: WorkspaceConfig, workspaceDir?: string) => Promise<string | null>;
@@ -42,6 +43,11 @@ export type OrchestratorDeps = {
   generateHostsBlock: (domains: string[]) => string;
   applyHosts: (block: string) => Promise<void>;
   removeHosts: () => Promise<void>;
+  /** Throws if Compose can't read the file. Starts nothing. */
+  checkComposeYaml: (
+    yaml: string,
+    options: { projectName: string; workspaceDir: string },
+  ) => Promise<void>;
   composeUp: (options: ComposeExecOptions) => Promise<void>;
   composeWait: (options: ComposeWaitOptions) => Promise<void>;
   composeLogs: (
