@@ -1,11 +1,18 @@
+import { execFile } from "node:child_process";
 import { platform } from "node:os";
+import { promisify } from "node:util";
+
+type StopTreeDeps = {
+  os?: NodeJS.Platform;
+  exec?: (command: string, args: string[]) => Promise<unknown>;
+};
 
 /**
  * Sends a signal to a process and, when it leads its own process group, to
  * everything it started. A dev command usually runs under `sh -c`, so
  * signalling only the shell would leave the real server running.
  */
-export function signalProcessTree(pid: number, signal: NodeJS.Signals): void {
+function signalProcessTree(pid: number, signal: NodeJS.Signals): void {
   if (platform() !== "win32") {
     try {
       process.kill(-pid, signal);
@@ -41,8 +48,8 @@ export function isGroupAlive(pid: number, kill: typeof process.kill = process.ki
   }
 }
 
-/** Detached services lead their own process group; on Windows there are no groups. */
-function isTreeAlive(pid: number): boolean {
+/** Services lead their own process group; on Windows there are no groups. */
+export function isTreeAlive(pid: number): boolean {
   if (platform() === "win32") return isAlive(pid);
   return isGroupAlive(pid) || isAlive(pid);
 }
@@ -56,11 +63,21 @@ function trySignal(pid: number, signal: NodeJS.Signals): void {
 }
 
 /**
- * Stops a process lo1 did not spawn in this run, waiting for it and its
- * children to exit so its port is free again, and killing whatever is left
- * of the group if it outlasts the timeout.
+ * Stops a process and its children, waiting for them all to exit so that its port is free
+ * again, and killing whatever is left of the group if it outlasts the timeout.
  */
-export async function stopProcessTree(pid: number, timeoutMs: number): Promise<void> {
+export async function stopProcessTree(
+  pid: number,
+  timeoutMs: number,
+  { os = platform(), exec = promisify(execFile) }: StopTreeDeps = {},
+): Promise<void> {
+  if (os === "win32") {
+    // Windows has no process groups or SIGTERM. This fails if the process has already exited.
+    await exec("taskkill", ["/pid", String(pid), "/t", "/f"]).catch(() => {});
+    await waitForTreeExit(pid, KILL_WAIT_MS);
+    return;
+  }
+
   trySignal(pid, "SIGTERM");
   if (await waitForTreeExit(pid, timeoutMs)) return;
 
@@ -74,9 +91,10 @@ const KILL_WAIT_MS = 2000;
 
 /** Polls until the process tree is gone; false if it outlasts `timeoutMs`. */
 async function waitForTreeExit(pid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  // Not Date.now(), which jumps when the system clock is changed.
+  const deadline = performance.now() + timeoutMs;
   while (isTreeAlive(pid)) {
-    if (Date.now() >= deadline) return false;
+    if (performance.now() >= deadline) return false;
     await new Promise((r) => setTimeout(r, 100));
   }
   return true;

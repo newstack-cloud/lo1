@@ -4,12 +4,14 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { startProcess } from "../../src/runner/process";
 import {
+  stopHostProcesses,
   stopWorkspace,
   hydrateHandles,
   runServicePreStop,
   type StopDeps,
 } from "../../src/orchestrator/stop";
 import type { ServiceHandle } from "../../src/orchestrator/service";
+import { readState, writeState } from "../../src/orchestrator/state";
 import type { WorkspaceState, OrchestratorEvent } from "../../src/orchestrator/types";
 import { buildEndpointRegistry } from "../../src/discovery/registry";
 import type { WorkspaceConfig } from "@lo1/sdk";
@@ -70,6 +72,16 @@ describe("stopWorkspace", () => {
     expect(deps.composeDown).not.toHaveBeenCalled();
     expect(deps.removeState).not.toHaveBeenCalled();
     expect(events.some((e) => e.kind === "phase" && e.phase.includes("No running"))).toBe(true);
+  });
+
+  it("should stop the services it started when the state file has gone missing", async () => {
+    const deps = makeDeps({ readState: mock(() => Promise.resolve(null)) });
+    const stop = mock(() => Promise.resolve());
+    const handle: ServiceHandle = { serviceName: "web", type: "process", running: true, stop };
+
+    await stopWorkspace({ workspaceDir: "/workspace", handles: [handle] }, deps);
+
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it("should call preStop workspace hook when defined", async () => {
@@ -392,6 +404,54 @@ describe("stopWorkspace", () => {
     expect(stopped).toEqual(["api", "worker"]);
     // exec should NOT be called — in-memory handles manage their own stop
     expect(deps.exec).not.toHaveBeenCalled();
+  });
+});
+
+describe("stopHostProcesses", () => {
+  const EXITED_PID = 99_999_999;
+
+  /** Records api with `pid`, runs `stop` as api's own stop, and gives what's recorded after. */
+  async function recordedAfterStopping(
+    pid: number,
+    stop: (record: (pid: number) => Promise<void>) => Promise<void>,
+  ) {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-stop-"));
+    const record = (apiPid: number) =>
+      writeState(
+        { ...sampleState, services: { api: { runner: "process", pid: apiPid } } },
+        dir,
+      );
+    try {
+      await record(pid);
+      const api: ServiceHandle = {
+        serviceName: "api",
+        type: "process",
+        pid,
+        running: true,
+        stop: () => stop(record),
+      };
+      await stopHostProcesses(dir, [api]);
+      return (await readState(dir))?.services;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("should forget a process that has stopped", async () => {
+    expect(await recordedAfterStopping(EXITED_PID, async () => {})).toEqual({});
+  });
+
+  // This test's own process stands in for one that's still running.
+  it("should keep the record of a process that it couldn't stop", async () => {
+    const services = await recordedAfterStopping(process.pid, async () => {});
+
+    expect(services).toEqual({ api: { runner: "process", pid: process.pid } });
+  });
+
+  it("should keep the process that a restart records while the old one stops", async () => {
+    const services = await recordedAfterStopping(EXITED_PID, (record) => record(process.pid));
+
+    expect(services).toEqual({ api: { runner: "process", pid: process.pid } });
   });
 });
 

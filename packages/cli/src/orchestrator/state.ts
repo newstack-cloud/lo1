@@ -1,4 +1,5 @@
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WorkspaceState } from "./types";
 
@@ -11,7 +12,11 @@ function statePath(workspaceDir = "."): string {
 export async function writeState(state: WorkspaceState, workspaceDir = "."): Promise<void> {
   const dir = join(workspaceDir, ".lo1");
   await mkdir(dir, { recursive: true });
-  await writeFile(statePath(workspaceDir), JSON.stringify(state, null, 2), "utf-8");
+  // Writing in place empties the file first. If lo1 were killed then, or another command read it,
+  // the running services would be lost track of.
+  const temporary = join(dir, `state.${randomUUID()}.tmp`);
+  await writeFile(temporary, JSON.stringify(state, null, 2), "utf-8");
+  await rename(temporary, statePath(workspaceDir));
 }
 
 export async function readState(workspaceDir = "."): Promise<WorkspaceState | null> {

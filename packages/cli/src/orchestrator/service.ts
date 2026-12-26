@@ -64,6 +64,8 @@ export type StartServiceOptions = {
   /** Replace the service's existing container rather than reusing it (restarts). */
   recreate?: boolean;
   signal?: AbortSignal;
+  /** Called as soon as the service is running, before it's ready. */
+  onStarted?: (handle: ServiceHandle) => Promise<void>;
   onOutput?: (line: OutputLine) => void;
   onHookOutput?: (output: HookOutput) => void;
 };
@@ -125,6 +127,7 @@ export async function startService(
 
   const started = await startRunner(runner, { ...options, serviceConfig }, env, deps);
   try {
+    await options.onStarted?.(started.handle);
     await waitUntilReady(started, options, deps);
     await plugin?.prepare();
     await userHooks.postStart();

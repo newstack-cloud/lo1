@@ -2,6 +2,7 @@ import { describe, it, expect, mock } from "bun:test";
 import { resolve } from "node:path";
 import { createLogger, OrchestratorError } from "../../src/orchestrator/load";
 import { startWorkspace } from "../../src/orchestrator/start";
+import type { ServiceHandle } from "../../src/orchestrator/service";
 import type { OrchestratorDeps, OrchestratorEvent, WorkspaceState } from "../../src/orchestrator/types";
 import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
 
@@ -903,6 +904,126 @@ describe("startWorkspace", () => {
 
     expect(phases).not.toContain("Cleaning up previous workspace run");
     expect(deps.composeDown).not.toHaveBeenCalled();
+  });
+
+  describe("while it's starting", () => {
+    const states = (deps: OrchestratorDeps) =>
+      (deps.writeState as ReturnType<typeof mock>).mock.calls.map(
+        ([state]: WorkspaceState[]) => [state.ready, state.services] as const,
+      );
+
+    /** A process that `stop` ends, as `startService` reports it. */
+    function fakeProcess(serviceName: string, pid: number): ServiceHandle {
+      const handle: ServiceHandle = {
+        serviceName,
+        type: "process",
+        pid,
+        running: true,
+        stop: async () => void (handle.running = false),
+      };
+      return handle;
+    }
+
+    it("should save each process as soon as it's running, so it's not lost if lo1 is killed", async () => {
+      const deps = makeDeps({
+        buildDag: mock(() => ({ layers: [["api", "web"]], order: ["api", "web"], serviceCount: 2 })),
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = fakeProcess(serviceName, serviceName === "api" ? 101 : 102);
+          await onStarted?.(handle);
+          return handle;
+        }),
+      });
+
+      await startWorkspace({}, deps);
+
+      const api = { runner: "process" as const, pid: 101 };
+      const web = { runner: "process" as const, pid: 102 };
+      expect(states(deps)).toEqual([
+        [false, {}],
+        [false, { api, web }],
+        [false, { api, web }],
+        [true, { api, web }],
+      ]);
+    });
+
+    it("should leave stopped processes out of the saved state when a service fails", async () => {
+      const deps = makeDeps({
+        startService: mock(async ({ serviceName, onStarted }) => {
+          if (serviceName === "web") throw new Error("no port");
+          const handle = fakeProcess(serviceName, 101);
+          await onStarted?.(handle);
+          return handle;
+        }),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("no port");
+
+      expect(states(deps)).toEqual([
+        [false, {}],
+        [false, { api: { runner: "process" as const, pid: 101 } }],
+        [false, {}],
+      ]);
+    });
+
+    it("should drop an init task from the saved state once it has finished", async () => {
+      const config = makeConfig();
+      config.services.api.initTask = true;
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = fakeProcess(serviceName, 101);
+          if (serviceName === "web") return { ...handle, type: "compose" as const };
+          await onStarted?.(handle);
+          await handle.stop();
+          return handle;
+        }),
+      });
+
+      await startWorkspace({}, deps);
+
+      expect(states(deps).slice(0, 3)).toEqual([
+        [false, {}],
+        [false, { api: { runner: "process" as const, pid: 101 } }],
+        [false, {}],
+      ]);
+    });
+
+    it("should still save what's running after an earlier write failed", async () => {
+      let writes = 0;
+      const deps = makeDeps({
+        writeState: mock(async () => {
+          writes += 1;
+          if (writes === 2) throw new Error("disk full");
+        }),
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = fakeProcess(serviceName, 101);
+          await onStarted?.(handle).catch(async (err: unknown) => {
+            await handle.stop();
+            throw err;
+          });
+          return handle;
+        }),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("disk full");
+
+      expect(states(deps).at(-1)).toEqual([false, {}]);
+      expect(writes).toBe(3);
+    });
+
+    it("should not save containers, which Compose keeps track of", async () => {
+      const deps = makeDeps({
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = { ...fakeProcess(serviceName, 0), type: "compose" as const, pid: undefined };
+          await onStarted?.(handle);
+          return handle;
+        }),
+      });
+
+      await startWorkspace({}, deps);
+
+      expect(states(deps).map(([ready]) => ready)).toEqual([false, true]);
+    });
   });
 
   it("should not report an interrupt as a failure while another service is still stopping", async () => {

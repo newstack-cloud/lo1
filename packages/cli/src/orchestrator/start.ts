@@ -72,6 +72,7 @@ type LayerStartContext = {
   pluginEnvVars: Record<string, string>;
   workspaceDir: string;
   compose: ComposeContext;
+  processes: ProcessRecord;
   detached: boolean;
   signal?: AbortSignal;
   deps: OrchestratorDeps;
@@ -212,6 +213,9 @@ export async function startWorkspace(
     pluginEnvVars: composeResult.pluginEnvVars,
     workspaceDir,
     compose: composeContext,
+    processes: createProcessRecord((services) =>
+      deps.writeState({ ...baseState, services, ready: false }, workspaceDir),
+    ),
     detached: options.detached === true,
     signal: options.signal,
     deps,
@@ -399,6 +403,33 @@ export function buildServiceState(handles: ServiceHandle[]): Record<string, Serv
   return services;
 }
 
+type ProcessRecord = ReturnType<typeof createProcessRecord>;
+
+/**
+ * Saves the host processes started so far. Compose keeps track of containers, but if lo1 is
+ * killed while it's starting, only this lets the next `lo1 up` or `lo1 down` find a process.
+ */
+function createProcessRecord(write: (services: Record<string, ServiceState>) => Promise<void>) {
+  const handles: ServiceHandle[] = [];
+  let writing = Promise.resolve();
+
+  /** One at a time, since a layer's services start together. Leaves out what has stopped. */
+  const save = () => {
+    // A write that failed has been reported, and mustn't stop later ones.
+    writing = writing.catch(() => {}).then(() => write(buildServiceState(handles)));
+    return writing;
+  };
+
+  return {
+    save,
+    add: async (handle: ServiceHandle) => {
+      if (handle.type !== "process") return;
+      handles.push(handle);
+      await save();
+    },
+  };
+}
+
 async function runWorkspaceHook(ctx: WorkspaceHookContext): Promise<void> {
   const command = ctx.config.hooks?.[ctx.hookName];
   if (!command) return;
@@ -439,9 +470,12 @@ async function startLayerService(name: string, ctx: LayerStartContext): Promise<
     plugin: findPluginLifecycle(name, ctx),
     detached: ctx.detached,
     signal: ctx.signal,
+    onStarted: ctx.processes.add,
     onOutput: (line) => ctx.emit({ kind: "output", line }),
     onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
   });
+  // An init task has finished by now, and something else could be given its pid.
+  if (serviceConfig.initTask) await ctx.processes.save();
   const status = serviceConfig.initTask ? "completed" : "started";
   ctx.emit({ kind: "service", service: name, status });
   return handle;
@@ -512,6 +546,8 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
         // Best-effort cleanup
       }
     }
+    // Teardown then stops only what's still running, and runs no hooks for the rest.
+    await ctx.processes.save().catch(() => {});
     throw err;
   }
 

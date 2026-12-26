@@ -21,7 +21,8 @@ function makeSpawnFn(
       stderr,
       stdin: null,
       stdio: [null, stdout, stderr] as const,
-      pid: 456,
+      // Above any real pid, since lo1 checks what's running and signals it.
+      pid: 99_999_999,
       connected: false,
       exitCode: null,
       signalCode: null,
@@ -45,7 +46,7 @@ function makeSpawnFn(
       stdout.push(null);
       stderr.push(null);
       emitter.emit("close", exitCode);
-    }, delay);
+    }, delay).unref();
 
     return child;
   });
@@ -119,18 +120,78 @@ describe("startProcess", () => {
     expect(outputs[0].timestamp).toBeInstanceOf(Date);
   });
 
-  it("should send signal to child process on stop", async () => {
-    const spawnFn = makeSpawnFn(0, undefined, 500);
+  describe.skipIf(platform() === "win32")("stopping a real process", () => {
+    /** Starts a command that prints the pid of something it started, and waits for that. */
+    async function startPrintingPid(command: string) {
+      const printed = Promise.withResolvers<number>();
+      const handle = startProcess({
+        serviceName: "api",
+        command,
+        cwd: tmpdir(),
+        env: {},
+        onOutput: ({ text }) => printed.resolve(Number.parseInt(text, 10)),
+      });
+      return { handle, childPid: await printed.promise };
+    }
 
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    it("should stop what a compound command started, not only its shell", async () => {
+      const { handle, childPid } = await startPrintingPid(
+        "true && sh -c 'echo $$; exec sleep 30'; echo end",
+      );
+      expect(childPid).not.toBe(handle.pid);
+      expect(isAlive(childPid)).toBe(true);
+
+      await handle.stop(2000);
+
+      expect(isAlive(childPid)).toBe(false);
+      expect(handle.running).toBe(false);
+    });
+
+    it("should stop what a command leaves running after it exits", async () => {
+      const { handle, childPid } = await startPrintingPid("sleep 30 >/dev/null 2>&1 & echo $!");
+      await handle.exitPromise;
+      expect(handle.running).toBe(true);
+
+      await handle.stop(2000);
+
+      expect(isAlive(childPid)).toBe(false);
+      expect(handle.running).toBe(false);
+    });
+
+    it("should not wait for something that left the group and holds the output open", async () => {
+      const escape =
+        "const { spawn } = require('node:child_process');" +
+        "const child = spawn('sleep', ['30'], { detached: true, stdio: 'inherit' });" +
+        "console.log(child.pid); setInterval(() => {}, 1000);";
+      const { handle, childPid } = await startPrintingPid(`"${process.execPath}" -e "${escape}"`);
+      try {
+        await handle.stop(2000);
+
+        expect(isAlive(childPid)).toBe(true);
+        expect(handle.running).toBe(false);
+      } finally {
+        process.kill(childPid, "SIGKILL");
+      }
+    });
+  });
+
+  it("should not wait forever for a process that it can't stop", async () => {
+    const spawnFn = makeSpawnFn(0, undefined, 60_000);
     const handle = startProcess(
-      { serviceName: "web", command: "sleep 10", cwd: "/app", env: {} },
+      { serviceName: "web", command: "sudo serve", cwd: "/app", env: {} },
       spawnFn,
     );
 
-    await handle.stop(100);
-
-    const child = (spawnFn as ReturnType<typeof mock>).mock.results[0].value;
-    expect(child.kill).toHaveBeenCalled();
+    expect(await handle.stop(100)).toBeNull();
   });
 
   it("should resolve exitPromise with exit code", async () => {
