@@ -77,7 +77,9 @@ export type ComposeSpawnFn = (
   options: { cwd?: string; stdio: ["ignore", "pipe", "pipe"] },
 ) => SpawnedChild;
 
-function buildBaseArgs(options: ComposeExecOptions): string[] {
+export function buildBaseArgs(
+  options: Pick<ComposeExecOptions, "projectName" | "fileArgs">,
+): string[] {
   const args = [
     "compose",
     "--progress",
@@ -211,13 +213,16 @@ export type ComposeWaitOptions = {
   /** Services that must exit (code 0) before being considered ready.
    *  Typically init-task containers like migrators or seed scripts. */
   waitForExit?: string[];
+  /** Services that must not exit. Any other that exits with code 0 counts as ready. */
+  mustKeepRunning?: string[];
 };
 
 /**
  * Polls `docker compose ps` until all target services reach a terminal state:
  * - Long-running services: "running" with health "healthy" or no healthcheck
  * - Init-task services (in `waitForExit`): must reach "exited" with code 0
- * Throws on unhealthy services, non-zero exit codes, or timeout.
+ * Throws on unhealthy services, non-zero exit codes, services in `mustKeepRunning` that
+ * exited, or timeout.
  */
 export async function composeWait(
   options: ComposeWaitOptions,
@@ -229,6 +234,7 @@ export async function composeWait(
   const startTime = Date.now();
   const targetServices = new Set(options.services);
   const mustExit = new Set(options.waitForExit ?? []);
+  const mustKeepRunning = new Set(options.mustKeepRunning ?? []);
 
   if (targetServices.size === 0) return;
 
@@ -274,6 +280,9 @@ export async function composeWait(
       } else if (status.State === "exited") {
         if (status.ExitCode !== 0) {
           throw new ComposeExecError(`Service "${service}" exited with code ${status.ExitCode}`);
+        }
+        if (mustKeepRunning.has(service)) {
+          throw new ComposeExecError(`Service "${service}" exited, but it has to keep running`);
         }
         // exit code 0 → completed successfully
       } else {

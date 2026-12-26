@@ -14,6 +14,7 @@ import {
   discoverExtraComposeServices,
   extraComposeInitTasks,
 } from "../compose/generate";
+import type { ServicePlans } from "../compose/plan";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
 import {
@@ -28,6 +29,8 @@ import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
 import { trustCaddyCa as defaultTrustCaddyCa } from "../tls/setup";
 import { getAcmeConfig, writeProxyDockerfile } from "../tls/acme";
+import { createPluginLifecycle, type PluginLifecycle } from "../plugin/lifecycle";
+import { execInContainer } from "../runner/exec";
 import { startService as defaultStartService } from "./service";
 import { writeState as defaultWriteState } from "./state";
 import { loadWorkspace, OrchestratorError, type LoadedWorkspace } from "./load";
@@ -64,6 +67,7 @@ type LayerStartContext = {
   layers: string[][];
   config: WorkspaceConfig;
   plugins: Map<string, Plugin>;
+  plans: ServicePlans;
   registry: EndpointRegistry;
   pluginEnvVars: Record<string, string>;
   workspaceDir: string;
@@ -104,6 +108,7 @@ function createDefaultDeps(): OrchestratorDeps {
     removeState: (dir) => import("./state").then((m) => m.removeState(dir)),
     findPortConflicts: (config, planned) => findPortConflicts(config, planned),
     initLogDir,
+    execInContainer: (options) => execInContainer(options),
   };
 }
 
@@ -125,7 +130,7 @@ export async function startWorkspace(
 
   // Before the previous run is stopped, so that a mistake found here leaves it running.
   const loaded = await loadWorkspace(deps, options, workspaceDir, emit);
-  const { config, dag, registry, plugins, plannedServices } = loaded;
+  const { config, dag, registry, plugins, plans, plannedServices } = loaded;
   checkAborted(options.signal);
   await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
   checkAborted(options.signal);
@@ -202,6 +207,7 @@ export async function startWorkspace(
     layers: dag.layers,
     config,
     plugins,
+    plans,
     registry,
     pluginEnvVars: composeResult.pluginEnvVars,
     workspaceDir,
@@ -406,6 +412,60 @@ async function runWorkspaceHook(ctx: WorkspaceHookContext): Promise<void> {
   });
 }
 
+function findPluginLifecycle(name: string, ctx: LayerStartContext): PluginLifecycle | undefined {
+  const plan = ctx.plans.get(name);
+  const plugin = ctx.plugins.get(ctx.config.services[name].type);
+  if (!plan || !plugin) return undefined;
+  return createPluginLifecycle({
+    ...ctx,
+    name,
+    plugin,
+    plan,
+    execInContainer: ctx.deps.execInContainer,
+  });
+}
+
+async function startLayerService(name: string, ctx: LayerStartContext): Promise<ServiceHandle> {
+  const serviceConfig = ctx.config.services[name];
+  ctx.emit({ kind: "service", service: name, status: "starting" });
+  const handle = await ctx.deps.startService({
+    serviceName: name,
+    serviceConfig,
+    config: ctx.config,
+    registry: ctx.registry,
+    pluginEnvVars: ctx.pluginEnvVars,
+    workspaceDir: ctx.workspaceDir,
+    compose: ctx.compose,
+    plugin: findPluginLifecycle(name, ctx),
+    detached: ctx.detached,
+    signal: ctx.signal,
+    onOutput: (line) => ctx.emit({ kind: "output", line }),
+    onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
+  });
+  const status = serviceConfig.initTask ? "completed" : "started";
+  ctx.emit({ kind: "service", service: name, status });
+  return handle;
+}
+
+/**
+ * Shows a failure while the rest of its layer is still starting. lo1 only stops once they
+ * have finished, which can take long enough for the user to press Ctrl+C.
+ */
+function reportEarlyFailure(
+  name: string,
+  err: unknown,
+  starting: Set<string>,
+  { signal, emit }: LayerStartContext,
+): void {
+  if (signal?.aborted || starting.size === 0) return;
+  const reason = err instanceof Error ? err.message : String(err);
+  const others = [...starting].join(", ");
+  emit({
+    kind: "error",
+    message: `${name} couldn't start: ${reason}. Waiting for ${others} before stopping`,
+  });
+}
+
 async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHandle[]> {
   const allHandles: ServiceHandle[] = [];
 
@@ -420,38 +480,29 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
       );
       checkAborted(ctx.signal);
 
-      const layerPromises = layer
-        .filter((name) => ctx.config.services[name].mode !== "skip")
-        .map(async (name) => {
-          const serviceConfig = ctx.config.services[name];
-          ctx.emit({ kind: "service", service: name, status: "starting" });
-          const handle = await ctx.deps.startService({
-            serviceName: name,
-            serviceConfig,
-            config: ctx.config,
-            registry: ctx.registry,
-            pluginEnvVars: ctx.pluginEnvVars,
-            workspaceDir: ctx.workspaceDir,
-            compose: ctx.compose,
-            detached: ctx.detached,
-            signal: ctx.signal,
-            onOutput: (line) => ctx.emit({ kind: "output", line }),
-            onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
-          });
-          const status = serviceConfig.initTask ? "completed" : "started";
-          ctx.emit({ kind: "service", service: name, status });
+      const names = layer.filter((name) => ctx.config.services[name].mode !== "skip");
+      const starting = new Set(names);
+      const failures: unknown[] = [];
+      const layerPromises = names.map(async (name) => {
+        try {
+          const handle = await startLayerService(name, ctx);
+          starting.delete(name);
           return handle;
-        });
+        } catch (err) {
+          starting.delete(name);
+          failures.push(err);
+          reportEarlyFailure(name, err, starting, ctx);
+          throw err;
+        }
+      });
 
       const results = await Promise.allSettled(layerPromises);
       for (const result of results) {
         if (result.status === "fulfilled") allHandles.push(result.value);
       }
 
-      const firstFailure = results.find((r) => r.status === "rejected");
-      if (firstFailure) {
-        throw (firstFailure as PromiseRejectedResult).reason;
-      }
+      // The last, as a failure is reported early unless nothing else is starting.
+      if (failures.length > 0) throw failures.at(-1);
     }
   } catch (err) {
     for (const handle of allHandles) {

@@ -1,4 +1,4 @@
-import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
+import type { ExecResult, Plugin, PluginContext, StepResult, WorkspaceConfig } from "@lo1/sdk";
 import type { PlannedServices } from "../discovery/ports";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { DagResult } from "../dag/index";
@@ -14,6 +14,7 @@ import type {
   ComposeLogLine,
   ComposeLogsHandle,
 } from "../runner/compose";
+import type { ContainerExecOptions } from "../runner/exec";
 import type { ComposeContext, ServiceHandle, StartServiceOptions } from "./service";
 import type { PortClaim } from "../doctor/ports";
 import type { TrustResult } from "../tls/setup";
@@ -26,7 +27,16 @@ export type OrchestratorEvent =
   | { kind: "hook"; hook: string; output: HookOutput }
   | { kind: "output"; line: OutputLine }
   | { kind: "probe"; service: string; status: "polling" | "ready" | "failed"; attempt?: number }
+  | StepEvent
   | { kind: "error"; message: string };
+
+/** What came of a named piece of work that a plugin did for a service. */
+export type StepEvent = {
+  kind: "step";
+  service: string;
+  title: string;
+  durationMs: number;
+} & ({ result: StepResult } | { result: "failed"; error: string });
 
 export type OrchestratorDeps = {
   loadConfig: (configPath?: string) => Promise<WorkspaceConfig>;
@@ -59,6 +69,8 @@ export type OrchestratorDeps = {
   composeDown: (options: ComposeExecOptions & { clean?: boolean }) => Promise<void>;
   composePs: (options: ComposeExecOptions) => Promise<ComposeServiceStatus[]>;
   startService: (options: StartServiceOptions) => Promise<ServiceHandle>;
+  /** Runs a command in one of a plugin's containers. */
+  execInContainer: (options: ContainerExecOptions) => Promise<ExecResult>;
   executeHook: (
     hookName: string,
     command: string,

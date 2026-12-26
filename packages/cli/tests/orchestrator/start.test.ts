@@ -84,6 +84,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     discoverExtraComposeServices: mock(() => Promise.resolve([])),
     composeDown: mock(() => Promise.resolve()),
     composePs: mock(() => Promise.resolve([])),
+    execInContainer: mock(() => Promise.resolve({ stdout: "", stderr: "" })),
     startService: mock((opts) =>
       Promise.resolve({
         serviceName: opts.serviceName,
@@ -565,7 +566,7 @@ describe("startWorkspace", () => {
 
   it("should not ask Compose to check the file when no plugin planned a container", async () => {
     const config = makeConfig();
-    config.services.api = { ...config.services.api, type: "box" };
+    config.services.api = { ...config.services.api, type: "box", command: undefined };
     const box: Plugin = { api: 1, plan: () => ({ run: { kind: "process", command: "serve" } }) };
     const deps = makeDeps({
       loadConfig: mock(() => Promise.resolve(config)),
@@ -745,7 +746,7 @@ describe("startWorkspace", () => {
 
     it("should leave it running when Compose can't read what a plugin planned", async () => {
       const config = makeConfig();
-      config.services.api = { ...config.services.api, type: "box" };
+      config.services.api = { ...config.services.api, type: "box", command: undefined };
       const healthcheck = { test: ["CMD", "ready"], interval: "5" };
       const box: Plugin = {
         api: 1,
@@ -902,6 +903,26 @@ describe("startWorkspace", () => {
 
     expect(phases).not.toContain("Cleaning up previous workspace run");
     expect(deps.composeDown).not.toHaveBeenCalled();
+  });
+
+  it("should not report an interrupt as a failure while another service is still stopping", async () => {
+    const controller = new AbortController();
+    const events: OrchestratorEvent[] = [];
+    const deps = makeDeps({
+      buildDag: mock(() => ({ layers: [["api", "web"]], order: ["api", "web"], serviceCount: 2 })),
+      startService: mock(async ({ serviceName }) => {
+        controller.abort();
+        if (serviceName === "web") await new Promise((resolve) => setTimeout(resolve, 5));
+        throw new Error("Startup aborted");
+      }),
+    });
+
+    await expect(
+      startWorkspace({ signal: controller.signal, onEvent: (event) => events.push(event) }, deps),
+    ).rejects.toThrow("Startup aborted");
+
+    expect(deps.startService).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.kind === "error")).toEqual([]);
   });
 
   it("should not start infrastructure when signal is already aborted", async () => {
