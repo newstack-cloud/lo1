@@ -4,6 +4,7 @@ import { platform } from "node:os";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { followLines } from "../output/line-buffer";
+import { signalProcessTree } from "./process-tree";
 
 const debug = createLog("runner:process");
 
@@ -57,23 +58,6 @@ export type SpawnFn = (cmd: string, args: string[], options: SpawnOptions) => Ch
 
 function defaultSpawn(cmd: string, args: string[], options: SpawnOptions): ChildProcess {
   return spawn(cmd, args, options);
-}
-
-/**
- * Sends a signal to a process and, when it leads its own process group, to
- * everything it started. A dev command usually runs under `sh -c`, so
- * signalling only the shell would leave the real server running.
- */
-export function signalProcessTree(pid: number, signal: NodeJS.Signals): void {
-  if (platform() !== "win32") {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {
-      // Not a process group leader; fall back to the process itself.
-    }
-  }
-  process.kill(pid, signal);
 }
 
 function spawnDetached(
