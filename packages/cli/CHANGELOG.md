@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.6.0](https://github.com/newstack-cloud/lo1/compare/cli/v0.5.1...cli/v0.6.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* contributeCompose, configureContainer, provisionInfra, seedData and watchForChanges are removed from Plugin, with their types. Return `api: 1` and a plan() function instead, use prepare() to provision and seed, and use watch() to restart on changes. A plugin no longer has a name; its type is the key it is declared under in lo1.yaml.
+
+### Features
+
+* **cli:** link to the troubleshooting page from lo1 doctor ([f49eb2f](https://github.com/newstack-cloud/lo1/commit/f49eb2f390cc65b780609f3b325dc8f8cea757b9))
+* **cli:** load TypeScript and globally installed plugins, and check their settings ([54820ea](https://github.com/newstack-cloud/lo1/commit/54820ea469361a36d6a5c7c114839ab744910bbc))
+* **cli:** plan plugins' services and add their containers to the Compose file ([43a989b](https://github.com/newstack-cloud/lo1/commit/43a989b1fc19d37145aeaaa4efadb7be3410b1ac))
+* **cli:** refuse plugins this version of lo1 can't run ([b2df8f4](https://github.com/newstack-cloud/lo1/commit/b2df8f4f16a1654a65101ca98d1f7114c014805b))
+* replace the plugin API with one that describes what a service runs ([2ae9b44](https://github.com/newstack-cloud/lo1/commit/2ae9b443f8dfbfe608bd55fc58d0053df3f79d60))
+
+
+### Bug Fixes
+
+* **cli:** find more mistakes in lo1.yaml before stopping the previous run ([610eb9c](https://github.com/newstack-cloud/lo1/commit/610eb9c44bf2c2d84e5b1e0507506300e500df3b))
+* **cli:** fix type error in hosts file write ([a0b474a](https://github.com/newstack-cloud/lo1/commit/a0b474ae28fdae8b352e43c5825079986af9ae47))
+* **cli:** keep lo1 and its services running when a watch or restart fails ([f2d4a19](https://github.com/newstack-cloud/lo1/commit/f2d4a19a981aff680cfdf31270a66f22e7318337))
+* **cli:** show the values a plugin passes along with a log message ([d0fa0c2](https://github.com/newstack-cloud/lo1/commit/d0fa0c2ce437912b09aa63ab12d3a0242bf1190e))
+
 ## [0.5.1](https://github.com/newstack-cloud/lo1/compare/cli/v0.5.0...cli/v0.5.1) (2026-11-18)
 
 
