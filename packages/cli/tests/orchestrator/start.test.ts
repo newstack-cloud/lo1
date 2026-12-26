@@ -462,7 +462,9 @@ describe("startWorkspace", () => {
   });
 
   it("should apply mode override to all services", async () => {
-    const deps = makeDeps();
+    const config = makeConfig();
+    for (const service of Object.values(config.services)) service.containerImage = "app:1";
+    const deps = makeDeps({ loadConfig: mock(() => Promise.resolve(config)) });
 
     await startWorkspace({ modeOverride: "container" }, deps);
 
@@ -611,6 +613,34 @@ describe("startWorkspace", () => {
       expect(deps.removeState).not.toHaveBeenCalled();
       expect(deps.writeComposeFile).not.toHaveBeenCalled();
       expect(deps.initLogDir).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["dev mode has no command", { mode: "dev", command: undefined }, "no command"],
+      ["container mode has nothing to run", { mode: "container" }, "containerImage"],
+    ] as const)("should leave it running when a service in %s", async (_case, api, problem) => {
+      const config = makeConfig();
+      config.services.api = { ...config.services.api, ...api };
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(config)),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow(problem);
+
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when the extraCompose file can't be read", async () => {
+      const deps = makeDeps({
+        loadConfig: mock(() => Promise.resolve(makeConfig({ extraCompose: "./missing.yaml" }))),
+        discoverExtraComposeServices: mock(() => Promise.reject(new Error("no such file"))),
+        readState: mock(() => Promise.resolve(previous)),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("no such file");
+
+      expect(deps.composeDown).not.toHaveBeenCalled();
     });
 
     it("should leave it running when interrupted while loading", async () => {

@@ -26,7 +26,7 @@ import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
 import { trustCaddyCa as defaultTrustCaddyCa } from "../tls/setup";
 import { getAcmeConfig, verifyAcmeEnv, writeProxyDockerfile } from "../tls/acme";
-import { startService as defaultStartService, BUILTIN_TYPES } from "./service";
+import { startService as defaultStartService, selectRunner, BUILTIN_TYPES } from "./service";
 import { writeState as defaultWriteState } from "./state";
 import { resolveServiceFilter } from "./filter";
 import { hydrateHandles } from "./stop";
@@ -116,6 +116,8 @@ type LoadedWorkspace = {
   dag: { layers: string[][] };
   registry: EndpointRegistry;
   plugins: Map<string, Plugin>;
+  /** The services in the `extraCompose` file. */
+  extraServices: string[];
 };
 
 type GeneratedFiles = {
@@ -147,7 +149,7 @@ export async function startWorkspace(
   const conflicts = await deps.findPortConflicts(config);
   if (conflicts.length > 0) throw new PortConflictError(conflicts);
 
-  const generated = await generateFiles(deps, config, workspaceDir, emit);
+  const generated = await generateFiles(deps, loaded, workspaceDir, emit);
   const { composeResult, infraInitTasks, caddyResult } = generated;
 
   checkAborted(options.signal);
@@ -315,13 +317,24 @@ async function loadWorkspace(
   const plugins = await deps.loadPlugins(config.plugins ?? {}, context);
   validatePluginTypes(config, plugins);
   config = await resolvePluginSettings(config, plugins, workspaceDir);
-  return { config, dag, registry, plugins };
+  assertCanRun(config);
+
+  const ecFile = extraComposeFile(config);
+  const extraServices = ecFile ? await deps.discoverExtraComposeServices(ecFile, workspaceDir) : [];
+  return { config, dag, registry, plugins, extraServices };
+}
+
+/** Checks that each built-in service says what to run. */
+function assertCanRun(config: WorkspaceConfig): void {
+  for (const [name, service] of Object.entries(config.services)) {
+    if (service.mode !== "skip" && BUILTIN_TYPES.has(service.type)) selectRunner(name, service);
+  }
 }
 
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
   deps: OrchestratorDeps,
-  config: WorkspaceConfig,
+  { config, extraServices }: LoadedWorkspace,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
 ): Promise<GeneratedFiles> {
@@ -331,12 +344,8 @@ async function generateFiles(
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
   await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars);
 
-  const ecFile = extraComposeFile(config);
   const infraInitTasks = extraComposeInitTasks(config);
-  if (ecFile) {
-    const extraServices = await deps.discoverExtraComposeServices(ecFile, workspaceDir);
-    composeResult.infraServices.push(...extraServices);
-  }
+  composeResult.infraServices.push(...extraServices);
 
   const caddyResult = deps.generateCaddyfile(config);
   await deps.writeCaddyfile(caddyResult.content, workspaceDir);
