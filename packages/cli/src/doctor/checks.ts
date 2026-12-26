@@ -190,7 +190,7 @@ export async function checkPorts(
     ];
   }
 
-  const conflicts = await findPortConflicts(config, probe);
+  const conflicts = await findPortConflicts(config, {}, probe);
   if (conflicts.length === 0) {
     return [{ id: "ports", status: "ok", message: "All ports lo1 needs are free" }];
   }

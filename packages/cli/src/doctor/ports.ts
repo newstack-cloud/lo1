@@ -1,5 +1,6 @@
 import { connect } from "node:net";
-import type { WorkspaceConfig } from "@lo1/sdk";
+import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
+import { findPlannedService, serviceAddress, type PlannedServices } from "../discovery/ports";
 import { Lo1Error } from "../errors";
 
 /** A host port lo1 will need, and what needs it. */
@@ -22,7 +23,10 @@ export class PortConflictError extends Lo1Error {
 }
 
 /** The host ports a workspace binds: the proxy's, then each running service's. */
-export function collectPortClaims(config: WorkspaceConfig): PortClaim[] {
+export function collectPortClaims(
+  config: WorkspaceConfig,
+  planned: PlannedServices = {},
+): PortClaim[] {
   const claims: PortClaim[] = [];
 
   if (config.proxy?.enabled !== false) {
@@ -37,16 +41,35 @@ export function collectPortClaims(config: WorkspaceConfig): PortClaim[] {
   }
 
   for (const [name, service] of Object.entries(config.services)) {
-    if (service.mode === "skip" || !service.port) continue;
-
-    const isContainer = service.mode === "container";
-    claims.push({
-      port: isContainer ? (service.hostPort ?? service.port) : service.port,
-      owner: `service "${name}"`,
-      setting: isContainer ? `services.${name}.hostPort` : `services.${name}.port`,
-    });
+    claims.push(...servicePortClaims(name, service, planned));
   }
 
+  return claims;
+}
+
+function servicePortClaims(
+  name: string,
+  service: ServiceConfig,
+  planned: PlannedServices,
+): PortClaim[] {
+  const claims: PortClaim[] = [];
+  const owner = `service "${name}"`;
+
+  const address = serviceAddress(name, service, planned);
+  if (address) {
+    const field = address.mode === "container" ? "hostPort" : "port";
+    claims.push({ port: address.hostPort, owner, setting: `services.${name}.${field}` });
+  }
+
+  const plan = findPlannedService(planned, name);
+  if (service.mode === "skip" || plan?.kind !== "containers") return claims;
+
+  for (const [key, { hostPort }] of Object.entries(plan.ports)) {
+    if (key === "main") continue;
+    // Only the plugin knows which of its settings, if any, changes this port.
+    const setting = `services.${name}.plugin`;
+    claims.push({ port: hostPort, owner: `${owner} ("${key}" port)`, setting });
+  }
   return claims;
 }
 
@@ -77,9 +100,10 @@ function acceptsConnections(host: string, port: number, timeoutMs: number): Prom
 
 export async function findPortConflicts(
   config: WorkspaceConfig,
+  planned: PlannedServices = {},
   probe: PortProbe = isPortInUse,
 ): Promise<PortClaim[]> {
-  const claims = collectPortClaims(config);
+  const claims = collectPortClaims(config, planned);
   const inUse = await Promise.all(claims.map((claim) => probe(claim.port)));
   return claims.filter((_, i) => inUse[i]);
 }

@@ -52,7 +52,13 @@ export function toComposeServices(
   return { services, volumes: [...volumes] };
 }
 
-function publishPort({ port, hostPort = port }: ContainerPort): string {
+/** A planned port, with the host port it's published on when the plan doesn't say. */
+export function withHostPort({ port, hostPort = port }: ContainerPort) {
+  return { port, hostPort };
+}
+
+function publishPort(planned: ContainerPort): string {
+  const { port, hostPort } = withHostPort(planned);
   return `${hostPort}:${port}`;
 }
 

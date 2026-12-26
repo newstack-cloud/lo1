@@ -1,4 +1,5 @@
 import type { WorkspaceConfig } from "@lo1/sdk";
+import { serviceAddress, type PlannedServices } from "../discovery/ports";
 
 /**
  * Collects all proxy domains from workspace config.
@@ -6,14 +7,14 @@ import type { WorkspaceConfig } from "@lo1/sdk";
  * proxy disabled there are none, so lo1 leaves the hosts file alone and
  * needs no sudo for it.
  */
-export function collectDomains(config: WorkspaceConfig): string[] {
+export function collectDomains(config: WorkspaceConfig, planned: PlannedServices = {}): string[] {
   if (config.proxy?.enabled === false) return [];
   const tld = config.proxy?.tld ?? "local";
   const baseDomain = `${config.name}.${tld}`;
   const domains = new Set<string>();
 
   for (const [name, service] of Object.entries(config.services)) {
-    if (service.mode === "skip" || !service.port) continue;
+    if (!serviceAddress(name, service, planned)) continue;
 
     domains.add(`${name}.${baseDomain}`);
 
@@ -43,14 +44,16 @@ function portSuffix(port: number, defaultPort: number): string {
  * straight to its host port when the proxy is disabled. Undefined for
  * services with no port, skip-mode services and init tasks.
  */
-export function serviceUrl(config: WorkspaceConfig, name: string): string | undefined {
+export function serviceUrl(
+  config: WorkspaceConfig,
+  name: string,
+  planned: PlannedServices = {},
+): string | undefined {
   const service = config.services[name];
-  if (!service?.port || service.mode === "skip" || service.initTask) return undefined;
+  const address = service && serviceAddress(name, service, planned);
+  if (!address || service.initTask) return undefined;
 
-  if (config.proxy?.enabled === false) {
-    const port = service.mode === "container" ? (service.hostPort ?? service.port) : service.port;
-    return `http://localhost:${port}`;
-  }
+  if (config.proxy?.enabled === false) return `http://localhost:${address.hostPort}`;
 
   const tls = config.proxy?.tls?.enabled === true;
   const suffix = tls

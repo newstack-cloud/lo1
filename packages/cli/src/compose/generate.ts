@@ -3,6 +3,7 @@ import { join, resolve, isAbsolute } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
+import { serviceAddress } from "../discovery/ports";
 import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
@@ -174,9 +175,8 @@ function addContainerServices(
       environment: envFor(name, service),
     };
 
-    if (service.port) {
-      svc.ports = [`${service.hostPort ?? service.port}:${service.port}`];
-    }
+    const address = serviceAddress(name, service, {});
+    if (address) svc.ports = [`${address.hostPort}:${address.port}`];
 
     const extraHosts = hostGatewayEntries();
     if (extraHosts) svc.extra_hosts = extraHosts;

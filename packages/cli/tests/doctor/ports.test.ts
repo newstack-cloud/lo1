@@ -62,9 +62,35 @@ describe("collectPortClaims", () => {
   });
 });
 
+describe("collectPortClaims, for a service that a plugin planned", () => {
+  const config: WorkspaceConfig = {
+    version: "1",
+    name: "shop",
+    proxy: { enabled: false, port: 80, tld: "local" },
+    services: {
+      db: { type: "postgres", path: ".", port: 9999, mode: "dev", dependsOn: [], initTask: false },
+    },
+  };
+
+  it("should claim every port the plan publishes, and not lo1.yaml's", () => {
+    const ports = { main: { container: "db", port: 5432, hostPort: 15432 }, admin: { container: "db-ui", port: 80, hostPort: 8081 } };
+
+    expect(collectPortClaims(config, { db: { kind: "containers", ports } })).toEqual([
+      { port: 15432, owner: 'service "db"', setting: "services.db.hostPort" },
+      { port: 8081, owner: 'service "db" ("admin" port)', setting: "services.db.plugin" },
+    ]);
+  });
+
+  it("should claim lo1.yaml's port for a process", () => {
+    expect(collectPortClaims(config, { db: { kind: "process" } })).toEqual([
+      { port: 9999, owner: 'service "db"', setting: "services.db.port" },
+    ]);
+  });
+});
+
 describe("findPortConflicts", () => {
   it("should return only the claims whose ports are in use", async () => {
-    const conflicts = await findPortConflicts(makeConfig(), async (port) => port === 3000);
+    const conflicts = await findPortConflicts(makeConfig(), {}, async (port) => port === 3000);
 
     expect(conflicts).toEqual([{ port: 3000, owner: 'service "api"', setting: "services.api.port" }]);
   });
