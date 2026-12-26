@@ -29,6 +29,9 @@ export type PluginFactory<Config = unknown> = (
  * order, it calls each one's `beforeStart`, starts it, waits for it to be healthy
  * and calls `prepare`. Services that depend on it start after that.
  *
+ * Its services can't set `command`, `containerImage` or `compose` in `lo1.yaml`, since `plan`
+ * decides what to run.
+ *
  * lo1 refuses a plugin that has any other member, so that an older lo1 never
  * silently ignores one added later. Keep a plugin's own state in its factory.
  */
@@ -69,6 +72,10 @@ export interface Plugin<Config = unknown> {
    * often against data from last time, so running it again must be safe. On
    * `lo1 up`, the services it depends on are ready, including their own `prepare`;
    * a restart doesn't check them.
+   *
+   * For a service with `initTask: true` in `lo1.yaml`, it runs once the main container or the
+   * process has exited with code 0, and any other containers are healthy. `exec` can't run a
+   * command in the main container then.
    */
   prepare?(context: PrepareContext<Config>): Promise<void>;
 
@@ -150,6 +157,9 @@ export type ContainerRun = {
    * Keyed by a name you choose. In Compose, `main` gets the service's name and any
    * other is `<service>-<key>`. A key can have letters, digits, `-` and `_`. The
    * service's own `env` goes to `main`, and replaces what its `environment` sets.
+   *
+   * It's an error if one exits, except `main` for an init task, and any that another waits
+   * for with `service_completed_successfully`.
    */
   containers: { main: ContainerDef } & Record<string, ContainerDef>;
   /**
