@@ -175,12 +175,18 @@ export async function stopWorkspace(
 
   if (config?.hooks?.preStop) {
     emit({ kind: "phase", phase: "Running preStop hook" });
-    await deps.executeHook("workspace:preStop", config.hooks.preStop, {
-      cwd: workspaceDir,
-      env: {},
-      signal: options.signal,
-      onOutput: (output) => emit({ kind: "hook", hook: "preStop", output }),
-    });
+    try {
+      await deps.executeHook("workspace:preStop", config.hooks.preStop, {
+        cwd: workspaceDir,
+        env: {},
+        signal: options.signal,
+        onOutput: (output) => emit({ kind: "hook", hook: "preStop", output }),
+      });
+    } catch (err) {
+      // Reported like a service's own preStop, so that a broken hook can't keep services running.
+      const message = err instanceof Error ? err.message : String(err);
+      emit({ kind: "error", message: `The workspace's preStop hook failed: ${message}` });
+    }
   }
 
   const handles = options.handles
