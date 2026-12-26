@@ -53,6 +53,13 @@ export function createEventFormatter(stream: { isTTY?: boolean } = process.stdou
         const attempt = event.attempt !== undefined ? ` (attempt ${event.attempt})` : "";
         return `${color(CYAN + BOLD, "[lo1]")} ${event.service}: probe ${event.status}${attempt}`;
       }
+      case "step": {
+        const seconds = `(${(event.durationMs / 1000).toFixed(1)}s)`;
+        const step = `${event.service}: ${event.title}`;
+        return event.result === "failed"
+          ? `${color(RED, "[error]")} ${step}: ${event.error} ${seconds}`
+          : `${color(CYAN + BOLD, "[lo1]")} ${step}: ${event.result} ${seconds}`;
+      }
       case "error":
         return `${color(RED, "[error]")} ${event.message}`;
     }

@@ -1,8 +1,10 @@
 import { join, resolve } from "node:path";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
+import { containerName } from "../compose/plan";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import type { EndpointRegistry } from "../discovery/registry";
+import type { PluginLifecycle } from "../plugin/lifecycle";
 import type { OutputLine } from "../runner/process";
 import type { HookOutput } from "../hooks/executor";
 import { startProcess as defaultStartProcess } from "../runner/process";
@@ -10,6 +12,7 @@ import {
   composeUp as defaultComposeUp,
   composeWait as defaultComposeWait,
   composeLogs as defaultComposeLogs,
+  ComposeExecError,
 } from "../runner/compose";
 import { executeHook as defaultExecuteHook } from "../hooks/executor";
 import { buildServiceEnv as defaultBuildServiceEnv } from "../discovery/registry";
@@ -54,6 +57,8 @@ export type StartServiceOptions = {
   pluginEnvVars: Record<string, string>;
   workspaceDir: string;
   compose?: ComposeContext;
+  /** For a service that a plugin planned. */
+  plugin?: PluginLifecycle;
   /** Host processes write straight to their log file so they can outlive lo1. */
   detached?: boolean;
   /** Replace the service's existing container rather than reusing it (restarts). */
@@ -99,8 +104,9 @@ export async function startService(
   options: StartServiceOptions,
   deps: StartServiceDeps = defaultDeps,
 ): Promise<ServiceHandle> {
-  const { serviceName, serviceConfig } = options;
-  const runner = selectRunner(serviceName, serviceConfig);
+  const { serviceName, plugin } = options;
+  const serviceConfig = withPlannedProcess(options.serviceConfig, plugin);
+  const runner = plugin ? plannedRunner(plugin) : selectRunner(serviceName, serviceConfig);
   debug("startService: name=%s mode=%s runner=%s", serviceName, serviceConfig.mode, runner);
 
   const env = deps.buildServiceEnv(
@@ -112,30 +118,61 @@ export async function startService(
     runner === "process" ? "host" : "container",
   );
 
-  const hookCwd = resolve(options.workspaceDir, serviceConfig.path);
-  const runHook = (command: string | undefined, hookName: string) =>
-    runHookIfDefined({ command, hookName, cwd: hookCwd, env, options, deps });
+  const userHooks = createUserHooks(serviceConfig, env, options, deps);
 
-  await runHook(serviceConfig.hooks?.preStart, `${serviceName}:preStart`);
+  await userHooks.preStart();
+  await plugin?.beforeStart();
 
-  const started = await startRunner(runner, options, env, deps);
-
-  if (serviceConfig.initTask) {
-    await waitForInitTask(started, options);
-  } else {
-    await waitForReadiness(started.handle, options, deps);
+  const started = await startRunner(runner, { ...options, serviceConfig }, env, deps);
+  try {
+    await waitUntilReady(started, options, deps);
+    await plugin?.prepare();
+    await userHooks.postStart();
+  } catch (err) {
+    // Nothing else has the handle yet, so nothing else could stop the service.
+    await started.handle.stop().catch(() => {});
+    throw err;
   }
-
-  await runHook(serviceConfig.hooks?.postStart, `${serviceName}:postStart`);
   return started.handle;
 }
 
+/** The shell commands that `lo1.yaml` sets for a service, each doing nothing if it isn't set. */
+function createUserHooks(
+  service: ServiceConfig,
+  env: Record<string, string>,
+  options: StartServiceOptions,
+  deps: StartServiceDeps,
+) {
+  const run = async (hook: "preStart" | "postStart") => {
+    const command = service.hooks?.[hook];
+    if (!command) return;
+    await deps.executeHook(`${options.serviceName}:${hook}`, command, {
+      cwd: resolve(options.workspaceDir, service.path),
+      env,
+      signal: options.signal,
+      onOutput: options.onHookOutput,
+    });
+  };
+  return { preStart: () => run("preStart"), postStart: () => run("postStart") };
+}
+
+function plannedRunner({ run }: PluginLifecycle): Runner {
+  return run.kind === "process" ? "process" : "compose";
+}
+
+/** Adds the process that a plugin planned, if it did. The service's own `env` wins. */
+function withPlannedProcess(service: ServiceConfig, plugin?: PluginLifecycle): ServiceConfig {
+  if (plugin?.run.kind !== "process") return service;
+  const { command, env } = plugin.run;
+  return { ...service, command, env: { ...env, ...service.env } };
+}
+
 /** Whether a service runs an image or a Compose file of its own. */
-export function runsOwnContainer(service: ServiceConfig): boolean {
+function runsOwnContainer(service: ServiceConfig): boolean {
   return service.mode === "container" && Boolean(service.containerImage || service.compose);
 }
 
-/** How lo1 runs a service. Throws if this version can't run it. */
+/** How lo1 runs a service that no plugin planned. Throws if this version can't run it. */
 export function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
   const isBuiltin = BUILTIN_TYPES.has(serviceConfig.type);
   if (isBuiltin && serviceConfig.mode === "dev") {
@@ -148,7 +185,7 @@ export function selectRunner(serviceName: string, serviceConfig: ServiceConfig):
   if (!isBuiltin) {
     throw new ServiceStartError(
       `Service "${serviceName}" has type "${serviceConfig.type}", which a plugin provides. ` +
-        `This version of lo1 can only run it in container mode, with a containerImage or a compose file`,
+        `This version of lo1 can't restart it on its own. Run lo1 up again instead`,
     );
   }
 
@@ -168,6 +205,15 @@ async function startRunner(
   return { handle: await startWithCompose(options, deps) };
 }
 
+async function waitUntilReady(
+  started: StartedRunner,
+  options: StartServiceOptions,
+  deps: StartServiceDeps,
+): Promise<void> {
+  if (options.serviceConfig.initTask) await waitForInitTask(started, options);
+  else await waitForReadiness(options, deps);
+}
+
 /**
  * An init task (a migration, a seed script) counts as started once it has
  * exited successfully, so services in later layers see its results.
@@ -177,21 +223,20 @@ async function waitForInitTask(started: StartedRunner, options: StartServiceOpti
   if (!started.exited) return;
 
   const code = await raceAbort(started.exited, options.signal);
-  if (code === "aborted") {
-    await started.handle.stop();
-    throw new ServiceStartError("Startup aborted");
-  }
+  if (code === "aborted") throw new ServiceStartError("Startup aborted");
   if (code !== 0) {
-    // Clean up anything the failed command left running.
-    await started.handle.stop().catch(() => {});
     const reason = code === null ? "failed to run" : `exited with code ${code}`;
     throw new ServiceStartError(`Init task "${options.serviceName}" ${reason}`);
   }
 }
 
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.resolve("aborted");
+  if (signal.aborted) {
+    // Nobody else handles its failure, which would crash lo1.
+    promise.catch(() => {});
+    return Promise.resolve("aborted");
+  }
 
   return new Promise((resolvePromise, reject) => {
     const onAbort = () => resolvePromise("aborted");
@@ -210,38 +255,13 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "a
 }
 
 async function waitForReadiness(
-  handle: ServiceHandle,
   options: StartServiceOptions,
   deps: StartServiceDeps,
 ): Promise<void> {
   const url = options.serviceConfig.readinessProbe;
   if (!url) return;
 
-  try {
-    await deps.waitForReady({ url, serviceName: options.serviceName, signal: options.signal });
-  } catch (err) {
-    await handle.stop();
-    throw err;
-  }
-}
-
-type HookRun = {
-  command: string | undefined;
-  hookName: string;
-  cwd: string;
-  env: Record<string, string>;
-  options: StartServiceOptions;
-  deps: StartServiceDeps;
-};
-
-async function runHookIfDefined(run: HookRun): Promise<void> {
-  if (!run.command) return;
-  await run.deps.executeHook(run.hookName, run.command, {
-    cwd: run.cwd,
-    env: run.env,
-    signal: run.options.signal,
-    onOutput: run.options.onHookOutput,
-  });
+  await deps.waitForReady({ url, serviceName: options.serviceName, signal: options.signal });
 }
 
 function startWithProcess(
@@ -283,10 +303,35 @@ function startWithProcess(
   };
 }
 
+/** What a service is called in Compose: one name, or one for each container of a plan. */
+function composeServiceNames({ serviceName, plugin }: StartServiceOptions): string[] {
+  if (plugin?.run.kind !== "containers") return [serviceName];
+  return Object.keys(plugin.run.containers).map((key) => containerName(serviceName, key));
+}
+
 /**
- * Starts a containerImage or compose-file service on its own, in its
- * dependency layer, and waits until it is running (healthy, if it has a
- * healthcheck) or, for an init task, until it has exited with code 0.
+ * The containers of a plan that have to stay up: all but an init task's main one, and those
+ * that another container waits for to finish.
+ */
+function longRunningContainers({ serviceName, serviceConfig, plugin }: StartServiceOptions) {
+  if (plugin?.run.kind !== "containers") return [];
+  const { containers } = plugin.run;
+  const finishing = Object.values(containers).flatMap(({ depends_on: dependencies = {} }) =>
+    Object.keys(dependencies).filter(
+      (key) => dependencies[key].condition === "service_completed_successfully",
+    ),
+  );
+  if (serviceConfig.initTask) finishing.push("main");
+  return Object.keys(containers)
+    .filter((key) => !finishing.includes(key))
+    .map((key) => containerName(serviceName, key));
+}
+
+/**
+ * Starts a containerImage or compose-file service, or a plan's containers, in
+ * the service's dependency layer. Waits until each container is running (healthy,
+ * if it has a healthcheck) or, for an init task, until the main one has exited with
+ * code 0.
  */
 async function startWithCompose(
   options: StartServiceOptions,
@@ -299,8 +344,12 @@ async function startWithCompose(
     );
   }
 
-  const services = [serviceName];
-  await composeUpWithHelpers(options, compose, deps);
+  const services = composeServiceNames(options);
+  try {
+    await composeUpWithHelpers(options, compose, deps);
+  } catch (err) {
+    throw describeComposeFailure(serviceName, err);
+  }
 
   const logs = deps.composeLogs({ ...compose, services }, (line) =>
     options.onOutput?.({
@@ -316,7 +365,8 @@ async function startWithCompose(
       ...compose,
       services,
       signal,
-      waitForExit: serviceConfig.initTask ? services : [],
+      waitForExit: serviceConfig.initTask ? [serviceName] : [],
+      mustKeepRunning: longRunningContainers(options),
     });
   } catch (err) {
     logs.kill();
@@ -333,6 +383,14 @@ async function startWithCompose(
   };
 }
 
+/** Names the service, and gives Docker's reason, which is the last line that it wrote. */
+function describeComposeFailure(serviceName: string, err: unknown): unknown {
+  if (!(err instanceof ComposeExecError)) return err;
+  const reason = err.stderr?.trim().split("\n").at(-1)?.trim();
+  const message = `Service "${serviceName}" couldn't start: ${err.message}`;
+  return new ComposeExecError(reason ? `${message}: ${reason}` : message, err.stderr);
+}
+
 /**
  * Brings up a compose-run service with --no-deps, which keeps compose from
  * also starting whatever its depends_on names and so re-running lo1 services
@@ -345,7 +403,7 @@ async function composeUpWithHelpers(
   deps: StartServiceDeps,
 ): Promise<void> {
   const { serviceName, signal } = options;
-  const services = [serviceName];
+  const services = composeServiceNames(options);
   const helpers = await deps.findComposeHelpers(options.config, options.workspaceDir, serviceName);
 
   if (options.recreate && helpers.length > 0) {

@@ -418,6 +418,29 @@ describe("composeWait", () => {
     expect(waitExec).toHaveBeenCalled();
   });
 
+  it("should throw when a service that has to keep running exits with code 0", async () => {
+    const waitExec = mock<ExecFn>(() =>
+      Promise.resolve({
+        stdout:
+          '{"Name":"lo1-db","Service":"db","State":"exited","Health":"","ExitCode":0}\n' +
+          '{"Name":"lo1-cache","Service":"db-cache","State":"exited","Health":"","ExitCode":0}\n',
+        stderr: "",
+      }),
+    );
+
+    const waiting = composeWait(
+      {
+        ...defaultOptions,
+        services: ["db", "db-cache"],
+        waitForExit: ["db"],
+        mustKeepRunning: ["db-cache"],
+      },
+      waitExec,
+    );
+
+    await expect(waiting).rejects.toThrow('Service "db-cache" exited, but it has to keep running');
+  });
+
   it("should throw when a service exits with non-zero code", async () => {
     const waitExec = mock<ExecFn>(() =>
       Promise.resolve({

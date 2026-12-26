@@ -124,7 +124,7 @@ describe("restartService", () => {
     const running = makeHandle("orders", { type: "container" });
 
     await expect(restartService("orders", running, ctx)).rejects.toThrow(
-      /only run it in container mode/,
+      /Run lo1 up again/,
     );
 
     expect(running.stop).not.toHaveBeenCalled();

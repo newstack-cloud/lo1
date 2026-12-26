@@ -1,10 +1,12 @@
 import { describe, it, expect, mock } from "bun:test";
+import { resolve } from "node:path";
 import {
   startService,
   ServiceStartError,
   type StartServiceOptions,
   type StartServiceDeps,
 } from "../../src/orchestrator/service";
+import { ComposeExecError } from "../../src/runner/compose";
 import { ReadinessProbeError } from "../../src/readiness/probe";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import type { EndpointRegistry } from "../../src/discovery/registry";
@@ -218,7 +220,7 @@ describe("startService", () => {
     await expect(startService(options, makeDeps())).rejects.toThrow(ServiceStartError);
   });
 
-  it("should say a plugin's service can only run in container mode for now", async () => {
+  it("should refuse a plugin's service that comes without its plan", async () => {
     const config = makeConfig({ cache: { type: "redis" } });
     const options = makeOptions({
       serviceName: "cache",
@@ -227,7 +229,7 @@ describe("startService", () => {
     });
 
     await expect(startService(options, makeDeps())).rejects.toThrow(
-      /"cache" has type "redis", which a plugin provides.*only run it in container mode/,
+      /"cache" has type "redis", which a plugin provides.*Run lo1 up again/,
     );
   });
 
@@ -411,6 +413,104 @@ describe("startService", () => {
     const probeOpts = (deps.waitForReady as ReturnType<typeof mock>).mock.calls[0][0];
     expect(probeOpts.url).toBe("http://localhost:3000/health");
     expect(probeOpts.serviceName).toBe("api");
+  });
+
+  it("should name a container's service and give Docker's reason when it can't start", async () => {
+    const config = makeConfig({
+      api: { mode: "container", containerImage: "myap:latest", command: undefined },
+    });
+    const stderr = " Image myap:latest Pulling\nError response from daemon: pull access denied\n";
+    const deps = makeDeps({
+      composeUp: mock(() =>
+        Promise.reject(new ComposeExecError("docker compose up failed with exit code 1", stderr)),
+      ),
+    });
+    const options = makeOptions({ serviceConfig: config.services.api, config });
+
+    await expect(startService(options, deps)).rejects.toThrow(
+      'Service "api" couldn\'t start: docker compose up failed with exit code 1: ' +
+        "Error response from daemon: pull access denied",
+    );
+  });
+
+  it("should run hooks in the service's folder, with its env, signal and output", async () => {
+    const config = makeConfig({
+      api: { path: "./services/api", hooks: { preStart: "./setup.sh", postStart: "./check.sh" } },
+    });
+    const deps = makeDeps();
+    const { signal } = new AbortController();
+    const onHookOutput = () => {};
+    const options = makeOptions({
+      serviceConfig: config.services.api,
+      config,
+      signal,
+      onHookOutput,
+    });
+
+    await startService(options, deps);
+
+    const settings = {
+      cwd: resolve("/workspace/services/api"),
+      env: { PORT: "3000" },
+      signal,
+      onOutput: onHookOutput,
+    };
+    expect((deps.executeHook as ReturnType<typeof mock>).mock.calls).toEqual([
+      ["api:preStart", "./setup.sh", settings],
+      ["api:postStart", "./check.sh", settings],
+    ]);
+  });
+
+  it.each([
+    ["every one of a service's, except those another waits to finish", false, ["db", "db-ui"]],
+    ["all but the main one of an init task", true, ["db-ui"]],
+  ])("should need a plan's containers to keep running: %s", async (_case, initTask, expected) => {
+    const config = makeConfig({ db: { type: "box", command: undefined, initTask } });
+    const deps = makeDeps();
+    const options = makeOptions({
+      serviceName: "db",
+      serviceConfig: config.services.db,
+      config,
+      plugin: {
+        run: {
+          kind: "containers",
+          containers: {
+            main: {
+              image: "db:1",
+              depends_on: {
+                setup: { condition: "service_completed_successfully" },
+                ui: { condition: "service_started" },
+              },
+            },
+            setup: { image: "setup:1" },
+            ui: { image: "ui:1" },
+          },
+        },
+        beforeStart: async () => {},
+        prepare: async () => {},
+      },
+    });
+
+    await startService(options, deps);
+
+    expect(deps.composeWait).toHaveBeenCalledWith(
+      expect.objectContaining({
+        services: ["db", "db-setup", "db-ui"],
+        waitForExit: initTask ? ["db"] : [],
+        mustKeepRunning: expected,
+      }),
+    );
+  });
+
+  it("should stop the process when its postStart hook fails", async () => {
+    const config = makeConfig({ api: { hooks: { postStart: "exit 3" } } });
+    const deps = makeDeps({ executeHook: mock(() => Promise.reject(new Error("exit 3"))) });
+    const options = makeOptions({ serviceConfig: config.services.api, config });
+
+    await expect(startService(options, deps)).rejects.toThrow("exit 3");
+
+    const [started] = (deps.startProcess as ReturnType<typeof mock>).mock.results;
+    expect(started.value.stop).toHaveBeenCalledTimes(1);
   });
 
   it("should stop process and throw when readinessProbe fails", async () => {

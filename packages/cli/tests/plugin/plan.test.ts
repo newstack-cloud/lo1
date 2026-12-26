@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Plugin, ServiceConfig, ServicePlan, Viewpoint, WorkspaceConfig } from "@lo1/sdk";
 import { planServices } from "../../src/plugin/plan";
+import { checkPlan } from "../../src/plugin/plan-schema";
 
 function makeConfig(services: Record<string, Partial<ServiceConfig>>): WorkspaceConfig {
   const defaults: ServiceConfig = {
@@ -38,12 +39,61 @@ describe("planServices", () => {
     const config = makeConfig({
       db: {},
       skipped: { mode: "skip" },
-      own: { mode: "container", containerImage: "own:1" },
-      composed: { mode: "container", compose: "compose.yaml" },
       api: { type: "service", command: "serve" },
     });
 
     expect([...(await planAll(planMain({}), config)).keys()]).toEqual(["db"]);
+  });
+
+  it.each(["command", "containerImage", "compose"] as const)(
+    "should refuse a service that sets %s, in any mode that runs it",
+    async (setting) => {
+      const service = { [setting]: "own" };
+      const config = makeConfig({
+        db: service,
+        cache: { ...service, mode: "container" },
+        skipped: { ...service, mode: "skip" },
+      });
+
+      const planning = planAll(planMain({}), config);
+
+      await expect(planning).rejects.toThrow(`db (type "box"): can't set ${setting}`);
+      await expect(planning).rejects.toThrow(`cache (type "box"): can't set ${setting}`);
+      await expect(planning).rejects.not.toThrow("skipped");
+    },
+  );
+
+  it("should refuse two services that publish the same port on this machine", async () => {
+    const plugin: Plugin = {
+      api: 1,
+      plan: ({ hostPort }) => ({
+        run: {
+          kind: "containers",
+          containers: { main: { image: "db:1" } },
+          ports: { main: { port: 5432, hostPort } },
+        },
+      }),
+    };
+    const plan = (services: Record<string, Partial<ServiceConfig>>) =>
+      planServices(makeConfig(services), new Map([["box", plugin]]), "/shop");
+
+    await expect(plan({ db: {}, orders: {} })).rejects.toThrow(
+      'orders: its port "main" would be published on 5432 on this machine, as is port "main" of service "db"',
+    );
+    expect((await plan({ db: {}, orders: { hostPort: 5433 } })).size).toBe(2);
+  });
+
+  it("should refuse references in any service's env, which it can't fill in yet", async () => {
+    const env = { URL: "${{ db.url }}" };
+    const config = makeConfig({
+      api: { type: "service", env },
+      old: { type: "service", mode: "skip", env },
+    });
+
+    const planning = planServices(config, new Map(), "/shop");
+
+    await expect(planning).rejects.toThrow("api: this version of lo1 can't fill in ${{ }}");
+    await expect(planning).rejects.not.toThrow("old");
   });
 
   it("should accept a process", async () => {
@@ -80,10 +130,27 @@ describe("planServices", () => {
     }
     const from = {} as Viewpoint;
 
-    const plan = (await planAll(new DatabasePlan())).get("db");
+    const checked = checkPlan(new DatabasePlan());
 
-    expect(plan?.outputs?.(from)).toEqual({ user: "shop" });
-    expect(plan?.dependentEnv?.(from)).toEqual({ DB_USER: "shop" });
+    if (!("plan" in checked)) throw new Error(checked.problems.join());
+    expect(checked.plan.outputs?.(from)).toEqual({ user: "shop" });
+    expect(checked.plan.dependentEnv?.(from)).toEqual({ DB_USER: "shop" });
+  });
+
+  const reference = "${{ cache.url }}";
+  it.each<[string, unknown, string]>([
+    ["a process's command", { run: { kind: "process", command: `serve ${reference}` } }, "fill in"],
+    [
+      "a process's env",
+      { run: { kind: "process", command: "serve", env: { URL: reference } } },
+      "fill in",
+    ],
+    ["a container's command", planMain({ command: [reference] }), "fill in"],
+    ["a container's entrypoint", planMain({ entrypoint: [reference] }), "fill in"],
+    ["a container's environment", planMain({ environment: { URL: reference } }), "fill in"],
+    ["dependentEnv", { ...planMain({}), dependentEnv: () => ({}) }, "dependentEnv"],
+  ])("should refuse what this version can't do yet: %s", async (_case, plan, message) => {
+    await expect(planAll(plan)).rejects.toThrow(message);
   });
 
   it.each<[string, unknown, string]>([

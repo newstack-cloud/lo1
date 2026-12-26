@@ -1,7 +1,9 @@
 import { describe, it, expect } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import type { WorkspaceConfig } from "@lo1/sdk";
 import {
   buildReadyJson,
@@ -260,5 +262,42 @@ describe("startWatching", () => {
       kind: "error",
       message: "Watching for changes failed to start: no watcher",
     });
+  });
+});
+
+describe("lo1 up", () => {
+  // The plugin can't plan, so lo1 stops before it reaches Docker, sudo or the hosts file.
+  it("should exit when it's finished, though a plugin left a timer running", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-up-"));
+    try {
+      const plugin = `export default () => {
+        setInterval(() => {}, 60_000);
+        return { api: 1, plan: () => { throw new Error("no databases listed"); } };
+      };`;
+      const lo1Yaml = {
+        version: "1",
+        name: "shop",
+        proxy: { enabled: false },
+        plugins: { box: "./box.mjs" },
+        services: { db: { type: "box", path: "." } },
+      };
+      await writeFile(join(dir, "box.mjs"), plugin);
+      await writeFile(join(dir, "lo1.yaml"), JSON.stringify(lo1Yaml));
+
+      const cli = resolve(import.meta.dir, "../../src/cli/index.ts");
+      const running = promisify(execFile)(process.execPath, [cli, "up"], {
+        cwd: dir,
+        timeout: 4000,
+      });
+
+      // `killed` would mean that it hung until the timeout.
+      await expect(running).rejects.toMatchObject({
+        code: 1,
+        killed: false,
+        stderr: expect.stringContaining("no databases listed"),
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

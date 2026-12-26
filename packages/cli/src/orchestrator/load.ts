@@ -29,6 +29,7 @@ export type LoadedWorkspace = {
   plugins: Map<string, Plugin>;
   /** The services in the `extraCompose` file. */
   extraServices: string[];
+  plans: ServicePlans;
   plannedServices: PlannedServices;
   composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
 };
@@ -70,7 +71,7 @@ export async function loadWorkspace(
   const registry = deps.buildEndpointRegistry(config, plannedServices);
   const composeResult = deps.generateCompose(config, plans);
   await checkPlannedContainers(deps, composeResult, plans, workspaceDir);
-  return { config, dag, registry, plugins, extraServices, plannedServices, composeResult };
+  return { config, dag, registry, plugins, extraServices, plans, plannedServices, composeResult };
 }
 
 /**

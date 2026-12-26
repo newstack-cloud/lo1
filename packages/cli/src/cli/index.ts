@@ -70,4 +70,8 @@ if (import.meta.main) {
   if (["hosts", "doctor"].includes(program.args[0])) {
     exitAfterOutput();
   }
+
+  // `up` has finished, but a plugin could have left a timer or a connection open, which would
+  // keep lo1 running. `unref` lets lo1 exit sooner when nothing else does.
+  if (program.args[0] === "up") setTimeout(exitAfterOutput, 1000).unref();
 }

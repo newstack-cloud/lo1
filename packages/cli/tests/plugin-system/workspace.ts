@@ -59,6 +59,8 @@ export type WorkspaceOptions = {
   plugins?: Record<string, string>;
   /** Off by default. */
   proxy?: Record<string, unknown>;
+  /** Stands in for running a command in a container. By default, that's an error. */
+  execInContainer?: OrchestratorDeps["execInContainer"];
   /** Files to write, keyed by a path relative to the workspace. */
   files?: Record<string, string>;
 };
@@ -73,13 +75,16 @@ export type TestWorkspace = {
   dir: string;
   /**
    * What happened, in order, each as `<what> <service>`: `up` (or `recreate`) and
-   * `healthy` for a container, `start` and `stop` for a host process, a hook's name,
-   * and what the fixture plugin adds. Stopping a container isn't recorded.
+   * `healthy` (or `finished`, for an init task) for a container, `start` and `stop` for a
+   * host process, a hook's name, and what the fixture plugin adds. Stopping a container
+   * isn't recorded.
    */
   journal: string[];
   events: OrchestratorEvent[];
   /** What each host process was last started with. */
   processes: Record<string, { command: string; env: Record<string, string> }>;
+  /** Set a service's to have its process, or an init task's main container, exit with that code. */
+  exitCodes: Record<string, number>;
   /** Host processes that nothing has stopped, by service name. */
   runningProcesses: string[];
   up(options?: UpOptions): Promise<StartResult>;
@@ -99,6 +104,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
   const journal: string[] = [];
   const events: OrchestratorEvent[] = [];
   const processes: TestWorkspace["processes"] = {};
+  const exitCodes: TestWorkspace["exitCodes"] = {};
   const runningProcesses: string[] = [];
 
   const remove = async () => {
@@ -113,7 +119,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     throw err;
   }
 
-  const serviceDeps = fakeServiceDeps(journal, processes, runningProcesses);
+  const serviceDeps = fakeServiceDeps(journal, processes, runningProcesses, exitCodes);
   const emit = (event: OrchestratorEvent) => void events.push(event);
   const restartContext = (started: StartResult): RestartContext => ({
     ...started,
@@ -131,6 +137,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     journal,
     events,
     processes,
+    exitCodes,
     runningProcesses,
     up: (upOptions = {}) =>
       startWorkspace(
@@ -140,7 +147,10 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
           signal: upOptions.signal,
           onEvent: emit,
         },
-        fakeOrchestratorDeps(journal, serviceDeps, upOptions),
+        {
+          ...fakeOrchestratorDeps(journal, serviceDeps, upOptions),
+          ...(options.execInContainer && { execInContainer: options.execInContainer }),
+        },
       ),
     restart: (name, started) =>
       restartService(
@@ -218,6 +228,9 @@ function fakeOrchestratorDeps(
     applyHosts: async () => {},
     removeHosts: async () => {},
     trustCaddyCa: async () => {},
+    execInContainer: async () => {
+      throw new Error("The test workspace has no execInContainer. Give createWorkspace one");
+    },
     startService: withoutRunning
       ? async ({ serviceName }) => {
           journal.push(`run ${serviceName}`);
@@ -231,6 +244,7 @@ function fakeServiceDeps(
   journal: string[],
   processes: TestWorkspace["processes"],
   runningProcesses: string[],
+  exitCodes: TestWorkspace["exitCodes"],
 ): StartServiceDeps {
   const record = (what: string, services: string[] = []) =>
     services.forEach((service) => journal.push(`${what} ${service}`));
@@ -238,7 +252,13 @@ function fakeServiceDeps(
   const fakes: StartServiceDeps = {
     composeUp: async ({ services, forceRecreate }) =>
       record(forceRecreate ? "recreate" : "up", services),
-    composeWait: async ({ services }) => record("healthy", services),
+    composeWait: async ({ services, waitForExit = [] }) =>
+      services.forEach((service) => {
+        if (waitForExit.includes(service) && exitCodes[service]) {
+          throw new Error(`Service "${service}" exited with code ${exitCodes[service]}`);
+        }
+        record(waitForExit.includes(service) ? "finished" : "healthy", [service]);
+      }),
     composeLogs: () => ({ kill: () => {} }),
     startProcess: ({ serviceName, command, env }) => {
       record("start", [serviceName]);
@@ -252,7 +272,10 @@ function fakeServiceDeps(
         get running() {
           return isRunning;
         },
-        exitPromise: new Promise<number | null>(() => {}),
+        exitPromise:
+          serviceName in exitCodes
+            ? Promise.resolve(exitCodes[serviceName])
+            : new Promise<number | null>(() => {}),
         stop: async () => {
           if (!isRunning) return 0;
           isRunning = false;
