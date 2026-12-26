@@ -118,7 +118,7 @@ describe("a plugin's settings", () => {
   });
 });
 
-describe.skip("the settings a plugin gets (skipped until lo1 calls plan)", () => {
+describe("the settings a plugin gets", () => {
   it("should give the plugin the settings its schema returns, with defaults filled in", async () => {
     const [service] = await planService({ path: "." });
 

@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { format } from "node:util";
 import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
@@ -16,11 +17,21 @@ import {
   discoverExtraComposeServices,
   extraComposeFile,
   extraComposeInitTasks,
+  usesComposeFile,
 } from "../compose/generate";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
-import { composeUp, composeWait, composeLogs, type ComposeLogLine } from "../runner/compose";
+import {
+  checkComposeYaml,
+  composeUp,
+  composeWait,
+  composeLogs,
+  type ComposeLogLine,
+} from "../runner/compose";
 import { loadPlugins } from "../plugin/loader";
+import { getMessage } from "../plugin/import";
+import { planServices, type ComposeFileServices } from "../plugin/plan";
+import type { ServicePlans } from "../compose/plan";
 import { resolvePluginSettings } from "../plugin/settings";
 import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
@@ -93,6 +104,7 @@ function createDefaultDeps(): OrchestratorDeps {
       writeProxyDockerfile(getAcmeConfig(config), workspaceDir),
     generateHostsBlock,
     applyHosts,
+    checkComposeYaml,
     removeHosts: () => import("../hosts/index").then((m) => m.removeHosts()),
     composeUp,
     composeWait,
@@ -118,6 +130,7 @@ type LoadedWorkspace = {
   plugins: Map<string, Plugin>;
   /** The services in the `extraCompose` file. */
   extraServices: string[];
+  composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
 };
 
 type GeneratedFiles = {
@@ -321,7 +334,53 @@ async function loadWorkspace(
 
   const ecFile = extraComposeFile(config);
   const extraServices = ecFile ? await deps.discoverExtraComposeServices(ecFile, workspaceDir) : [];
-  return { config, dag, registry, plugins, extraServices };
+  const fileServices = await readComposeFileServices(deps, config, workspaceDir);
+  for (const name of extraServices) fileServices.set(name, "one in the extraCompose file");
+  const plans = await planServices(config, plugins, workspaceDir, fileServices);
+  const composeResult = deps.generateCompose(config, plans);
+  await checkPlannedContainers(deps, composeResult, plans, workspaceDir);
+  return { config, dag, registry, plugins, extraServices, composeResult };
+}
+
+/**
+ * Checks that Compose accepts the containers plugins planned. With a file that it can't
+ * read, neither `lo1 up` nor `lo1 down` could stop the workspace again.
+ */
+async function checkPlannedContainers(
+  deps: OrchestratorDeps,
+  { yaml, projectName }: LoadedWorkspace["composeResult"],
+  plans: ServicePlans,
+  workspaceDir: string,
+): Promise<void> {
+  const planned = [...plans].filter(([, { run }]) => run.kind === "containers");
+  if (planned.length === 0) return;
+
+  try {
+    await deps.checkComposeYaml(yaml, { projectName, workspaceDir });
+  } catch (err) {
+    const names = planned.map(([name]) => `"${name}"`).join(", ");
+    throw new OrchestratorError(
+      `Couldn't check the generated Compose file, which has the containers that plugins ` +
+        `planned for ${names}: ${getMessage(err)}`,
+    );
+  }
+}
+
+/** The Compose services in services' own Compose files, with the file each is from. */
+async function readComposeFileServices(
+  deps: OrchestratorDeps,
+  config: WorkspaceConfig,
+  workspaceDir: string,
+): Promise<ComposeFileServices> {
+  const found: ComposeFileServices = new Map();
+  for (const [name, service] of Object.entries(config.services)) {
+    if (!service.compose || !usesComposeFile(service)) continue;
+    const file = resolve(workspaceDir, service.path, service.compose);
+    for (const composeService of await deps.discoverExtraComposeServices(file, workspaceDir)) {
+      found.set(composeService, `one in the Compose file of service "${name}"`);
+    }
+  }
+  return found;
 }
 
 /** Checks that each built-in service says what to run. */
@@ -334,13 +393,12 @@ function assertCanRun(config: WorkspaceConfig): void {
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
   deps: OrchestratorDeps,
-  { config, extraServices }: LoadedWorkspace,
+  { config, extraServices, composeResult }: LoadedWorkspace,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
 ): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
-  const composeResult = deps.generateCompose(config);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
   await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars);
 

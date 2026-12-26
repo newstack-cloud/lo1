@@ -130,6 +130,11 @@ export async function startService(
   return started.handle;
 }
 
+/** Whether a service runs an image or a Compose file of its own. */
+export function runsOwnContainer(service: ServiceConfig): boolean {
+  return service.mode === "container" && Boolean(service.containerImage || service.compose);
+}
+
 /** How lo1 runs a service. Throws if this version can't run it. */
 export function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
   const isBuiltin = BUILTIN_TYPES.has(serviceConfig.type);
@@ -138,8 +143,7 @@ export function selectRunner(serviceName: string, serviceConfig: ServiceConfig):
     throw new ServiceStartError(`Service "${serviceName}" is in dev mode but has no command`);
   }
 
-  const hasContainerSource = Boolean(serviceConfig.containerImage || serviceConfig.compose);
-  if (serviceConfig.mode === "container" && hasContainerSource) return "compose";
+  if (runsOwnContainer(serviceConfig)) return "compose";
 
   if (!isBuiltin) {
     throw new ServiceStartError(

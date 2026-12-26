@@ -1,0 +1,97 @@
+import type { ContainerDef, ContainerPort, ContainerRun, Mount, ServicePlan } from "@lo1/sdk";
+
+/** Each planned service's plan, by service name. */
+export type ServicePlans = Map<string, ServicePlan>;
+
+type ComposeMount = {
+  type: "bind" | "volume";
+  source: string;
+  target: string;
+  read_only?: boolean;
+  bind?: { create_host_path: boolean };
+};
+
+export type PlannedComposeService = Omit<ContainerDef, "mounts"> & {
+  ports?: string[];
+  volumes?: ComposeMount[];
+};
+
+/** The Compose name of a planned container: the service's own name for `main`. */
+export function containerName(service: string, key: string): string {
+  return key === "main" ? service : `${service}-${key}`;
+}
+
+/** The Compose name of a planned volume. The dot keeps it apart from other services' volumes. */
+function volumeName(service: string, volume: string): string {
+  return `${service}.${volume}`;
+}
+
+/** Turns the containers a plugin planned for a service into Compose services and volumes. */
+export function toComposeServices(
+  service: string,
+  { containers, ports = {} }: ContainerRun,
+): { services: Record<string, PlannedComposeService>; volumes: string[] } {
+  const services: Record<string, PlannedComposeService> = {};
+  const volumes = new Set<string>();
+
+  for (const [key, def] of Object.entries(containers)) {
+    const { mounts = [], depends_on: dependencies, ...fields } = escapeDollars(def);
+    for (const mount of mounts) {
+      if (isVolumeMount(mount)) volumes.add(volumeName(service, mount.volume));
+    }
+    const published = Object.values(ports).filter(({ container = "main" }) => container === key);
+
+    services[containerName(service, key)] = {
+      ...fields,
+      ...(dependencies && { depends_on: renameKeys(dependencies, service) }),
+      ...(published.length > 0 && { ports: published.map(publishPort) }),
+      ...(mounts.length > 0 && { volumes: mounts.map((mount) => toComposeMount(service, mount)) }),
+    };
+  }
+
+  return { services, volumes: [...volumes] };
+}
+
+function publishPort({ port, hostPort = port }: ContainerPort): string {
+  return `${hostPort}:${port}`;
+}
+
+/** A plugin can also set the field it doesn't use to `undefined`. */
+function isVolumeMount(mount: Mount): mount is Extract<Mount, { volume: string }> {
+  return "volume" in mount && mount.volume !== undefined;
+}
+
+function toComposeMount(service: string, mount: Mount): ComposeMount {
+  if (isVolumeMount(mount)) {
+    return { type: "volume", source: volumeName(service, mount.volume), target: mount.target };
+  }
+
+  return {
+    type: "bind",
+    source: mount.path,
+    target: mount.target,
+    ...(mount.readOnly && { read_only: true }),
+    // Docker would otherwise create a directory in place of a missing file.
+    bind: { create_host_path: false },
+  };
+}
+
+function renameKeys<T>(dependencies: Record<string, T>, service: string): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(dependencies).map(([key, value]) => [containerName(service, key), value]),
+  );
+}
+
+/** Compose expands `$` in the values of its files, and a plan's are literal. */
+function escapeDollars<T>(value: T): T {
+  // As a string, the replacement "$$" would mean a single "$".
+  if (typeof value === "string") return value.replaceAll("$", () => "$$") as T;
+
+  if (Array.isArray(value)) return value.map(escapeDollars) as T;
+
+  if (typeof value !== "object" || value === null) return value;
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, escapeDollars(item)]),
+  ) as T;
+}

@@ -7,6 +7,7 @@ import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
+import { toComposeServices, type PlannedComposeService, type ServicePlans } from "./plan";
 
 const debug = createLog("compose");
 
@@ -52,12 +53,15 @@ type ComposeDocService = {
 
 type ComposeDocument = {
   name: string;
-  services: Record<string, ComposeDocService>;
+  services: Record<string, ComposeDocService | (PlannedComposeService & { networks: string[] })>;
   networks: Record<string, { driver: string }>;
   volumes: Record<string, Record<string, never>>;
 };
 
-export function generateCompose(config: WorkspaceConfig): ComposeResult {
+export function generateCompose(
+  config: WorkspaceConfig,
+  plans: ServicePlans = new Map(),
+): ComposeResult {
   const projectName = projectId(config.name);
   debug("generateCompose: project=%s", projectName);
 
@@ -71,7 +75,11 @@ export function generateCompose(config: WorkspaceConfig): ComposeResult {
   const pluginEnvVars: Record<string, string> = {};
   const infraServices: string[] = [];
 
-  const appServices = addContainerServices(doc, config, containerEnvBuilder(config, pluginEnvVars));
+  const envFor = containerEnvBuilder(config, pluginEnvVars);
+  const appServices = [
+    ...addContainerServices(doc, config, plans, envFor),
+    ...addPlannedServices(doc, config, plans, envFor),
+  ];
 
   if (config.proxy?.enabled !== false) {
     addProxyService(doc, config);
@@ -83,14 +91,15 @@ export function generateCompose(config: WorkspaceConfig): ComposeResult {
   }
 
   const fileArgs = buildFileArgs(config);
-  const yaml = toYaml(doc, { noRefs: true, lineWidth: -1 });
+  // Unquoted, Compose reads some strings as numbers, such as 1_000.
+  const yaml = toYaml(doc, { noRefs: true, lineWidth: -1, forceQuotes: true });
 
   debug("generateCompose: infra=%d app=%d services", infraServices.length, appServices.length);
   return { yaml, fileArgs, projectName, pluginEnvVars, infraServices, appServices };
 }
 
 /** A per-service compose file only applies when the service runs in container mode. */
-function usesComposeFile(service: ServiceConfig): boolean {
+export function usesComposeFile(service: ServiceConfig): boolean {
   return Boolean(service.compose) && service.mode === "container";
 }
 
@@ -143,6 +152,7 @@ export function withHostGateway(
 function addContainerServices(
   doc: ComposeDocument,
   config: WorkspaceConfig,
+  plans: ServicePlans,
   envFor: ContainerEnvBuilder,
 ): string[] {
   const netId = networkId(config.name);
@@ -150,7 +160,7 @@ function addContainerServices(
 
   for (const [name, service] of Object.entries(config.services)) {
     if (service.mode !== "container") continue;
-    if (service.compose) continue;
+    if (service.compose || plans.has(name)) continue;
 
     if (!service.containerImage) {
       throw new ComposeError(
@@ -173,6 +183,42 @@ function addContainerServices(
 
     doc.services[name] = svc;
     names.push(name);
+  }
+
+  return names;
+}
+
+/**
+ * Adds the containers that plugins planned. The main one gets the environment lo1
+ * gives any container, in which the service's own `env` replaces what the plan sets.
+ */
+function addPlannedServices(
+  doc: ComposeDocument,
+  config: WorkspaceConfig,
+  plans: ServicePlans,
+  envFor: ContainerEnvBuilder,
+): string[] {
+  const names: string[] = [];
+  const extraHosts = hostGatewayEntries();
+
+  for (const [name, { run }] of plans) {
+    if (run.kind !== "containers") continue;
+
+    const { services, volumes } = toComposeServices(name, run);
+    const main = services[name];
+    const service = config.services[name];
+    main.environment = envFor(name, { ...service, env: { ...main.environment, ...service.env } });
+
+    for (const [containerName, container] of Object.entries(services)) {
+      doc.services[containerName] = {
+        ...container,
+        networks: [networkId(config.name)],
+        ...(extraHosts && { extra_hosts: extraHosts }),
+      };
+      names.push(containerName);
+    }
+
+    for (const volume of volumes) doc.volumes[volume] = {};
   }
 
   return names;

@@ -197,7 +197,8 @@ type RealDeps =
   | "readState"
   | "writeState"
   | "removeState"
-  | "findPortConflicts";
+  | "findPortConflicts"
+  | "initLogDir";
 
 function fakeOrchestratorDeps(
   journal: string[],
@@ -206,6 +207,7 @@ function fakeOrchestratorDeps(
 ): Omit<OrchestratorDeps, RealDeps> & Partial<OrchestratorDeps> {
   return {
     ...(!checkPorts && { findPortConflicts: async () => [] }),
+    checkComposeYaml: async () => {},
     composeUp: serviceDeps.composeUp,
     composeWait: serviceDeps.composeWait,
     composeLogs: serviceDeps.composeLogs,
