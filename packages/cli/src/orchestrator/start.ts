@@ -102,7 +102,7 @@ function createDefaultDeps(): OrchestratorDeps {
     readState: (dir) => import("./state").then((m) => m.readState(dir)),
     writeState: defaultWriteState,
     removeState: (dir) => import("./state").then((m) => m.removeState(dir)),
-    findPortConflicts: (config) => findPortConflicts(config),
+    findPortConflicts: (config, planned) => findPortConflicts(config, planned),
     initLogDir,
   };
 }
@@ -125,7 +125,9 @@ export async function startWorkspace(
 
   // Before the previous run is stopped, so that a mistake found here leaves it running.
   const loaded = await loadWorkspace(deps, options, workspaceDir, emit);
-  const { config, dag, registry, plugins } = loaded;
+  const { config, dag, registry, plugins, plannedServices } = loaded;
+  checkAborted(options.signal);
+  await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
   checkAborted(options.signal);
   options.onLoaded?.();
 
@@ -133,7 +135,7 @@ export async function startWorkspace(
   await deps.initLogDir(workspaceDir);
 
   // Checked once the previous run has stopped, since it may hold the same ports.
-  const conflicts = await deps.findPortConflicts(config);
+  const conflicts = await deps.findPortConflicts(config, plannedServices);
   if (conflicts.length > 0) throw new PortConflictError(conflicts);
 
   const generated = await generateFiles(deps, loaded, workspaceDir, emit);
@@ -152,6 +154,7 @@ export async function startWorkspace(
     ...(options.modeOverride && { modeOverride: options.modeOverride }),
     infraServices: composeResult.infraServices,
     infraInitTasks,
+    ...(Object.keys(plannedServices).length > 0 && { plannedServices }),
   };
   await deps.writeState({ ...baseState, ready: false }, workspaceDir);
 
@@ -235,6 +238,7 @@ export async function startWorkspace(
     logsHandle,
     plugins,
     registry,
+    plannedServices,
     pluginEnvVars: composeResult.pluginEnvVars,
     compose: composeContext,
     timings: timer.result(),
@@ -243,10 +247,18 @@ export async function startWorkspace(
 
 /** Measures consecutive startup phases; `mark` closes the phase that just ran. */
 function createPhaseTimer() {
-  const startedAt = Date.now();
+  let startedAt = Date.now();
   let phaseStart = startedAt;
   const phases: PhaseTiming[] = [];
   return {
+    /** Leaves out time spent waiting for the user, such as for a password. */
+    async exclude(wait: () => Promise<void>) {
+      const waitStart = Date.now();
+      await wait();
+      const waited = Date.now() - waitStart;
+      startedAt += waited;
+      phaseStart += waited;
+    },
     mark(name: string, include: boolean) {
       const now = Date.now();
       if (include) phases.push({ name, ms: now - phaseStart });
@@ -280,19 +292,24 @@ async function cleanupStaleWorkspace(
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
   deps: OrchestratorDeps,
-  { config, extraServices, composeResult }: LoadedWorkspace,
+  { config, extraServices, plannedServices, composeResult }: LoadedWorkspace,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
 ): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
-  await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars);
+  await preprocessServiceComposeFiles(
+    config,
+    workspaceDir,
+    composeResult.pluginEnvVars,
+    plannedServices,
+  );
 
   const infraInitTasks = extraComposeInitTasks(config);
   composeResult.infraServices.push(...extraServices);
 
-  const caddyResult = deps.generateCaddyfile(config);
+  const caddyResult = deps.generateCaddyfile(config, plannedServices);
   await deps.writeCaddyfile(caddyResult.content, workspaceDir);
 
   const hostsBlock = deps.generateHostsBlock(caddyResult.domains);

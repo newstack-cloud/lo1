@@ -5,7 +5,12 @@ import { promisify } from "node:util";
 import type { WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { loadWorkspaceConfig } from "../config/loader";
-import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
+import type { PlannedServices } from "../discovery/ports";
+import {
+  buildEndpointRegistry,
+  buildServiceEnv,
+  type EndpointRegistry,
+} from "../discovery/registry";
 import { composeDown, removeComposeNetwork } from "../runner/compose";
 import { networkId } from "../compose/generate";
 import { signalProcessTree } from "../runner/process";
@@ -188,8 +193,9 @@ function untrackedProcessHandles(
   );
 }
 
-type StopServicesContext = Omit<ServicePreStopContext, "handle" | "config"> & {
+type StopServicesContext = Omit<ServicePreStopContext, "handle" | "config" | "registry"> & {
   config: WorkspaceConfig | null;
+  plannedServices?: PlannedServices;
 };
 
 /** Stops each service, running its preStop hook first while it is still running. */
@@ -199,13 +205,15 @@ async function stopServiceHandles(
 ): Promise<void> {
   if (handles.length === 0) return;
 
+  const { config } = ctx;
+  const registry = config && buildEndpointRegistry(config, ctx.plannedServices);
   ctx.emit({ kind: "phase", phase: "Stopping services" });
   for (const handle of handles) {
     // Finished init tasks and replaced processes have nothing left to stop.
     if (handle.type === "process" && !handle.running) continue;
     ctx.emit({ kind: "service", service: handle.serviceName, status: "stopping" });
-    if (ctx.config && handle.running) {
-      await runServicePreStop({ ...ctx, handle, config: ctx.config });
+    if (config && registry && handle.running) {
+      await runServicePreStop({ ...ctx, handle, config, registry });
     }
     await handle.stop();
     ctx.emit({ kind: "service", service: handle.serviceName, status: "stopped" });
@@ -248,6 +256,7 @@ export async function stopWorkspace(
   await stopServiceHandles(handles, {
     config,
     workspaceDir,
+    plannedServices: state.plannedServices,
     pluginEnvVars: state.pluginEnvVars ?? {},
     executeHook: deps.executeHook,
     emit,
@@ -274,6 +283,7 @@ export type ServicePreStopContext = {
   handle: ServiceHandle;
   config: WorkspaceConfig;
   workspaceDir: string;
+  registry: EndpointRegistry;
   /** The plugin variables the service was started with, as its other hooks get them. */
   pluginEnvVars?: Record<string, string>;
   executeHook: OrchestratorDeps["executeHook"];
@@ -292,9 +302,8 @@ export async function runServicePreStop(ctx: ServicePreStopContext): Promise<voi
   if (!command) return;
 
   const consumerMode = ctx.handle.type === "process" ? "host" : "container";
-  const registry = buildEndpointRegistry(ctx.config);
   const pluginEnvVars = ctx.pluginEnvVars ?? {};
-  const env = buildServiceEnv(name, service, ctx.config, registry, pluginEnvVars, consumerMode);
+  const env = buildServiceEnv(name, service, ctx.config, ctx.registry, pluginEnvVars, consumerMode);
 
   try {
     await ctx.executeHook(`${name}:preStop`, command, {

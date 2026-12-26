@@ -12,6 +12,7 @@ import {
 } from "../../src/orchestrator/stop";
 import type { ServiceHandle } from "../../src/orchestrator/service";
 import type { WorkspaceState, OrchestratorEvent } from "../../src/orchestrator/types";
+import { buildEndpointRegistry } from "../../src/discovery/registry";
 import type { WorkspaceConfig } from "@lo1/sdk";
 
 const sampleState: WorkspaceState = {
@@ -133,6 +134,45 @@ describe("stopWorkspace", () => {
     const opts = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0][2];
     expect(opts.cwd).toBe(resolve("/workspace", "web"));
     expect(opts.env.LO1_SERVICE_NAME).toBe("web");
+  });
+
+  it("should give a preStop hook the addresses that plugins planned", async () => {
+    const service = { path: ".", mode: "dev" as const, dependsOn: [], initTask: false };
+    const deps = makeDeps({
+      readState: mock(() =>
+        Promise.resolve({
+          workspaceName: "shop",
+          projectName: "lo1-shop",
+          fileArgs: [],
+          workspaceDir: "/workspace",
+          services: {},
+          plannedServices: {
+            db: { kind: "containers" as const, ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+          },
+        }),
+      ),
+      loadConfig: mock(() =>
+        Promise.resolve({
+          version: "1" as const,
+          name: "shop",
+          services: {
+            db: { ...service, type: "postgres" },
+            api: { ...service, type: "service", hooks: { preStop: "./drain.sh" } },
+          },
+        }),
+      ),
+    });
+    const api: ServiceHandle = {
+      serviceName: "api",
+      type: "process",
+      running: true,
+      stop: async () => {},
+    };
+
+    await stopWorkspace({ workspaceDir: "/workspace", handles: [api] }, deps);
+
+    const [, , options] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
+    expect(options.env.LO1_SERVICE_DB_URL).toBe("http://localhost:15432");
   });
 
   it("should keep stopping services when a preStop hook fails", async () => {
@@ -497,6 +537,7 @@ describe("runServicePreStop", () => {
       handle: { serviceName: "api", type: "process", running: true, stop: async () => {} },
       config,
       workspaceDir: "/ws",
+      registry: buildEndpointRegistry(config),
       pluginEnvVars: { QUEUE_URL: "http://localhost:9324" },
       executeHook,
       emit: () => {},

@@ -9,8 +9,10 @@ import {
   recordedHandle,
   recordReplacement,
   startWatching,
+  sudoReasons,
   teardown,
 } from "../../src/cli/commands/up";
+import type { PlannedServices } from "../../src/discovery/ports";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
 import { readState, writeState } from "../../src/orchestrator/state";
 
@@ -35,6 +37,7 @@ const config: WorkspaceConfig = {
 
 const result = {
   config,
+  plannedServices: {},
   timings: {
     totalMs: 11_430,
     phases: [
@@ -67,8 +70,50 @@ describe("formatReadySummary", () => {
     );
   });
 
+  it("should show the URL of a service whose port only its plugin knows", () => {
+    const db = { ...config.services.api, type: "postgres", port: undefined };
+    const planned: PlannedServices = {
+      db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
+    };
+    const started = {
+      ...result,
+      config: { ...config, services: { db } },
+      plannedServices: planned,
+    };
+
+    expect(formatReadySummary(started, "/ws", false)).toContain("https://db.shop.local");
+  });
+
   it("should tell a foreground run how to stop", () => {
     expect(formatReadySummary(result, "/ws", false)).toContain("  Press Ctrl+C to stop\n");
+  });
+});
+
+describe("sudoReasons", () => {
+  const plannedConfig: WorkspaceConfig = {
+    version: "1",
+    name: "shop",
+    services: { db: { type: "postgres", path: ".", mode: "dev", dependsOn: [], initTask: false } },
+  };
+  const plannedServices: PlannedServices = {
+    db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
+  };
+
+  it("should need the hosts file for a port that only a plugin's plan has", () => {
+    expect(sudoReasons({ config: plannedConfig, plannedServices }, "darwin")).toEqual(["update /etc/hosts"]);
+    expect(sudoReasons({ config: plannedConfig, plannedServices: {} }, "darwin")).toEqual([]);
+  });
+
+  it("should need sudo to trust certificates on Linux only, and never on Windows", () => {
+    const tls = { enabled: true, port: 443 };
+    const loaded = {
+      config: { ...plannedConfig, proxy: { enabled: true, port: 80, tld: "local", tls } } as WorkspaceConfig,
+      plannedServices,
+    };
+
+    expect(sudoReasons(loaded, "linux")).toEqual(["update /etc/hosts", "trust TLS certificates"]);
+    expect(sudoReasons(loaded, "darwin")).toEqual(["update /etc/hosts"]);
+    expect(sudoReasons(loaded, "win32")).toEqual([]);
   });
 });
 

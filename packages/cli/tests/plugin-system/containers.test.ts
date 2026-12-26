@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import type { ContainerDef, ContainerRun, ServicePlan } from "@lo1/sdk";
+import type { PlannedServices } from "../../src/discovery/ports";
 import {
   createWorkspace,
   fixturePlan,
@@ -209,7 +210,7 @@ describe("a plugin's containers", () => {
   });
 });
 
-describe.skip("the ports a plugin plans (skipped until lo1 uses them for discovery, the proxy and port checks)", () => {
+describe("the ports a plugin plans", () => {
   // `lo1.yaml` gives `db` no `mode`, so it's `dev`, which means a host process for built-in types.
   // The plan has no outputs, since a `url` output would replace this one.
   it("should give other containers the address of the plan's main port, not lo1.yaml's", async () => {
@@ -232,6 +233,57 @@ describe.skip("the ports a plugin plans (skipped until lo1 uses them for discove
     await workspace.up({ withoutRunning: true });
 
     expect(await workspace.read(".lo1/Caddyfile")).toContain("reverse_proxy db:5432");
+  });
+
+  it("should send the proxy and other containers to whichever container has the main port", async () => {
+    const containers = { main: { image: "db:1" }, web: { image: "web:1" } };
+    const ports = { main: { container: "web", port: 8080 } };
+    await createPlannedWorkspace(
+      { run: { kind: "containers", containers, ports } },
+      {
+        proxy: { enabled: true },
+        services: {
+          worker: { type: "service", path: ".", mode: "container", containerImage: "worker:1" },
+        },
+      },
+    );
+
+    await workspace.up({ withoutRunning: true });
+
+    const { worker } = (await workspace.composeFile()).services;
+    expect(worker.environment.LO1_SERVICE_DB_URL).toBe("http://db-web:8080");
+    expect(await workspace.read(".lo1/Caddyfile")).toContain("reverse_proxy db-web:8080");
+  });
+
+  it("should start host processes with the plan's port on the host", async () => {
+    await createPlannedWorkspace(fixturePlan({ hostPort: 15432 }));
+
+    const { registry } = await workspace.up({ withoutRunning: true });
+
+    expect(registry.endpoints.get("db")?.externalUrl).toBe("http://localhost:15432");
+  });
+
+  it("should give a service's own Compose file the plan's address too", async () => {
+    await createPlannedWorkspace(fixturePlan(), {
+      services: {
+        worker: { type: "service", path: ".", mode: "container", compose: "worker.yaml" },
+      },
+      files: { "worker.yaml": "services: { worker: { image: 'worker:1' } }" },
+    });
+
+    await workspace.up({ withoutRunning: true });
+
+    expect(await workspace.read(".lo1/worker.compose.yaml")).toContain("http://db:5432");
+  });
+
+  it("should save where a planned service listens for later commands", async () => {
+    await createPlannedWorkspace(fixturePlan({ hostPort: 15432 }));
+
+    const { plannedServices } = await workspace.up({ withoutRunning: true });
+
+    const planned = { db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } } };
+    expect(plannedServices).toEqual(planned as PlannedServices);
+    expect(JSON.parse(await workspace.read(".lo1/state.json")).plannedServices).toEqual(planned);
   });
 
   it("should refuse to start when a port that a plugin publishes is in use", async () => {

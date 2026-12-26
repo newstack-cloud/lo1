@@ -113,6 +113,15 @@ describe("startWorkspace", () => {
     expect(result.timings.totalMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("should leave out the time beforeChanges takes, as the user may be typing a password", async () => {
+    const beforeChanges = () => new Promise<void>((done) => setTimeout(done, 200));
+
+    const { timings } = await startWorkspace({ beforeChanges }, makeDeps());
+
+    expect(timings.totalMs).toBeLessThan(200);
+    expect(timings.phases[0].ms).toBeLessThan(200);
+  });
+
   it("should time setup when a postInfrastructure hook runs", async () => {
     const config = makeConfig({ hooks: { postInfrastructure: "./migrate.sh" } });
     const deps = makeDeps({ loadConfig: mock(() => Promise.resolve(config)) });
@@ -807,6 +816,32 @@ describe("startWorkspace", () => {
 
       await expect(startWorkspace({}, deps)).rejects.toThrow("LO1_TEST_UNSET");
 
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when beforeChanges fails, as when sudo is refused", async () => {
+      const onLoaded = mock(() => {});
+      const deps = makeDeps({ readState: mock(() => Promise.resolve(previous)) });
+      const beforeChanges = mock(() => Promise.reject(new Error("sudo authentication failed")));
+
+      await expect(startWorkspace({ beforeChanges, onLoaded }, deps)).rejects.toThrow("sudo");
+
+      expect(beforeChanges).toHaveBeenCalledWith({ config: makeConfig(), plannedServices: {} });
+      expect(onLoaded).not.toHaveBeenCalled();
+      expect(deps.composeDown).not.toHaveBeenCalled();
+    });
+
+    it("should leave it running when interrupted during beforeChanges", async () => {
+      const controller = new AbortController();
+      const onLoaded = mock(() => {});
+      const deps = makeDeps({ readState: mock(() => Promise.resolve(previous)) });
+      const beforeChanges = async () => controller.abort();
+
+      await expect(
+        startWorkspace({ signal: controller.signal, beforeChanges, onLoaded }, deps),
+      ).rejects.toThrow("Startup aborted");
+
+      expect(onLoaded).not.toHaveBeenCalled();
       expect(deps.composeDown).not.toHaveBeenCalled();
     });
 

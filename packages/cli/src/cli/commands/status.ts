@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { readState } from "../../orchestrator/state";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { composePs, type ComposeServiceStatus } from "../../runner/compose";
+import { effectiveMode, serviceAddress } from "../../discovery/ports";
 import { serviceUrl } from "../../proxy/domains";
 import { applyModeOverride } from "../../orchestrator/load";
 import type { ServiceState, WorkspaceState } from "../../orchestrator/types";
@@ -141,6 +142,7 @@ export async function getWorkspaceStatus(
   });
   const composeByService = new Map(statuses.map((s) => [s.Service, s]));
 
+  const planned = state.plannedServices ?? {};
   const services: StatusServiceEntry[] = [];
   for (const [name, svc] of Object.entries(state.services)) {
     const svcConfig = config?.services[name];
@@ -154,15 +156,13 @@ export async function getWorkspaceStatus(
       composeByService,
       deps,
     });
-    const hostPort =
-      svcConfig?.mode === "container" ? (svcConfig.hostPort ?? svcConfig.port) : svcConfig?.port;
-    const url = config ? serviceUrl(config, name) : undefined;
+    const address = svcConfig && serviceAddress(name, svcConfig, planned);
+    const url = config ? serviceUrl(config, name, planned) : undefined;
     services.push({
       name,
       state: runState,
-      mode: svcConfig?.mode ?? svc.runner,
-      ...(svcConfig?.port !== undefined && { port: svcConfig.port }),
-      ...(hostPort !== undefined && { hostPort }),
+      mode: svcConfig ? effectiveMode(name, svcConfig, planned) : svc.runner,
+      ...(address && { port: address.port, hostPort: address.hostPort }),
       ...(url !== undefined && { url }),
     });
   }

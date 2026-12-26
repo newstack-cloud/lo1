@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertCanRestart } from "../../src/cli/commands/restart";
-import { removeState, writeState } from "../../src/orchestrator/state";
+import { assertCanRestart, restartServices } from "../../src/cli/commands/restart";
+import { initLogDir } from "../../src/logs/writer";
+import { readState, removeState, writeState } from "../../src/orchestrator/state";
 import type { WorkspaceState } from "../../src/orchestrator/types";
 
 describe("assertCanRestart", () => {
@@ -47,5 +48,42 @@ describe("assertCanRestart", () => {
     await expect(assertCanRestart(state, dir, AbortSignal.abort())).rejects.toThrow(
       "Restart interrupted",
     );
+  });
+});
+
+describe("restartServices", () => {
+  it("should use the addresses that plugins planned when the workspace started", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-restart-")));
+    try {
+      const command = `node -e "fs.writeFileSync('url', process.env.LO1_SERVICE_DB_URL)"`;
+      const services = {
+        db: { type: "box", path: "." },
+        migrate: { type: "service", path: ".", command, initTask: true },
+      };
+      const plugins = { box: "./box.mjs" };
+      await writeFile(
+        join(dir, "lo1.yaml"),
+        JSON.stringify({ version: "1", name: "shop", plugins, services }),
+      );
+      const state: WorkspaceState = {
+        workspaceName: "shop",
+        projectName: "lo1-shop",
+        fileArgs: [],
+        workspaceDir: dir,
+        services: {},
+        plannedServices: {
+          db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+        },
+      };
+      await writeState(state, dir);
+      await initLogDir(dir);
+
+      await restartServices(["migrate"], dir, new AbortController().signal);
+
+      expect(await readFile(join(dir, "url"), "utf-8")).toBe("http://localhost:15432");
+      expect((await readState(dir))?.plannedServices).toEqual(state.plannedServices);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

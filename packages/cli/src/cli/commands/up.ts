@@ -8,22 +8,23 @@ import { withWorkspaceLock } from "../../orchestrator/lock";
 import { readState, writeState } from "../../orchestrator/state";
 import { startService, type ServiceHandle } from "../../orchestrator/service";
 import { executeHook } from "../../hooks/executor";
-import { loadWorkspaceConfig } from "../../config/loader";
 import { collectDomains, serviceUrl } from "../../proxy/domains";
 import { appendLog, logDir } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
-import type { WorkspaceConfig } from "@lo1/sdk";
-import type { OrchestratorEvent, StartResult } from "../../orchestrator/types";
+import type { LoadedServices, OrchestratorEvent, StartResult } from "../../orchestrator/types";
 
 function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-type ReadyResult = Pick<StartResult, "config" | "timings">;
+type ReadyResult = Pick<StartResult, "config" | "plannedServices" | "timings">;
 
-function readyServices(config: WorkspaceConfig): { name: string; url: string }[] {
+function readyServices({
+  config,
+  plannedServices,
+}: LoadedServices): { name: string; url: string }[] {
   return Object.keys(config.services).flatMap((name) => {
-    const url = serviceUrl(config, name);
+    const url = serviceUrl(config, name, plannedServices);
     return url ? [{ name, url }] : [];
   });
 }
@@ -42,7 +43,7 @@ export function formatReadySummary(
     "",
   ];
 
-  const services = readyServices(config);
+  const services = readyServices(result);
   if (services.length > 0) {
     lines.push("  Services:");
     const maxName = Math.max(...services.map((s) => s.name.length));
@@ -69,7 +70,7 @@ export function buildReadyJson(result: ReadyResult, workspaceDir: string, detach
     detached,
     durationMs: result.timings.totalMs,
     phases: result.timings.phases,
-    services: readyServices(result.config),
+    services: readyServices(result),
     logs: logDir(workspaceDir),
   };
 }
@@ -77,20 +78,25 @@ export function buildReadyJson(result: ReadyResult, workspaceDir: string, detach
 /** Exit code when Ctrl+C interrupts startup before the workspace is ready. */
 export const EXIT_INTERRUPTED = 130;
 
-async function acquireSudo(): Promise<void> {
-  if (platform() === "win32") return;
+/** What starting these services needs sudo for. */
+export function sudoReasons(
+  { config, plannedServices }: LoadedServices,
+  os: NodeJS.Platform = platform(),
+): string[] {
+  if (os === "win32") return [];
 
-  const config = await loadWorkspaceConfig();
-  const domains = collectDomains(config);
-  const needsHosts = domains.length > 0;
-  const needsTls =
-    config.proxy?.enabled !== false && config.proxy?.tls?.enabled && platform() === "linux";
-
-  if (!needsHosts && !needsTls) return;
-
+  const { proxy } = config;
   const reasons: string[] = [];
-  if (needsHosts) reasons.push("update /etc/hosts");
-  if (needsTls) reasons.push("trust TLS certificates");
+  if (collectDomains(config, plannedServices).length > 0) reasons.push("update /etc/hosts");
+  if (proxy?.enabled !== false && proxy?.tls?.enabled && os === "linux") {
+    reasons.push("trust TLS certificates");
+  }
+  return reasons;
+}
+
+async function acquireSudo(loaded: LoadedServices): Promise<void> {
+  const reasons = sudoReasons(loaded);
+  if (reasons.length === 0) return;
 
   console.error(`lo1 needs sudo to ${reasons.join(" and ")}.\n`);
 
@@ -245,8 +251,6 @@ export const upCommand = new Command("up")
     const modeOverride = options.mode as "dev" | "container" | undefined;
     const workspaceDir = process.cwd();
 
-    await acquireSudo();
-
     const formatEvent = createEventFormatter();
     // After startup completes, suppress service output from stdout.
     // Logs still go to .lo1/logs/ — use `lo1 logs` to tail.
@@ -275,6 +279,7 @@ export const upCommand = new Command("up")
         detached,
         signal: controller.signal,
         onEvent,
+        beforeChanges: acquireSudo,
         onLoaded: () => {
           loaded = true;
         },

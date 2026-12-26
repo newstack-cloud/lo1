@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Command } from "commander";
 import type { WorkspaceConfig } from "@lo1/sdk";
@@ -92,13 +93,16 @@ export const restartCommand = new Command("restart")
     );
   });
 
-async function restartServices(
+export async function restartServices(
   names: string[],
   workspaceDir: string,
   signal: AbortSignal,
 ): Promise<void> {
   const state = await requireRunningWorkspace(workspaceDir);
-  const config = applyModeOverride(await loadWorkspaceConfig(), state.modeOverride);
+  const config = applyModeOverride(
+    await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml")),
+    state.modeOverride,
+  );
   validateRestartTargets(names, config);
 
   const emit = createRestartEventHandler(workspaceDir);
@@ -107,7 +111,7 @@ async function restartServices(
   const ctx = {
     ...loaded,
     workspaceDir,
-    registry: buildEndpointRegistry(config),
+    registry: buildEndpointRegistry(config, state.plannedServices),
     pluginEnvVars: state.pluginEnvVars ?? {},
     compose: { projectName: state.projectName, fileArgs: state.fileArgs, cwd: workspaceDir },
     detached: true,
