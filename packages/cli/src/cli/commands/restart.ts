@@ -1,17 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import { Command } from "commander";
-import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
+import type { WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { buildEndpointRegistry } from "../../discovery/registry";
 import { Lo1Error } from "../../errors";
 import { executeHook } from "../../hooks/executor";
 import { appendLog } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
-import { loadPlugins } from "../../plugin/loader";
-import { resolvePluginSettings } from "../../plugin/settings";
+import { applyModeOverride, loadNeededPlugins } from "../../orchestrator/load";
 import { restartService } from "../../orchestrator/restart";
 import { startService } from "../../orchestrator/service";
-import { applyModeOverride, buildServiceState, createLogger } from "../../orchestrator/start";
+import { buildServiceState } from "../../orchestrator/start";
 import { readState, writeState } from "../../orchestrator/state";
 import { hydrateHandles } from "../../orchestrator/stop";
 import { withWorkspaceLock } from "../../orchestrator/lock";
@@ -34,26 +33,6 @@ export function validateRestartTargets(names: string[], config: WorkspaceConfig)
       throw new RestartError(`Service "${name}" has mode: skip, so lo1 does not run it.`);
     }
   }
-}
-
-/**
- * Loads the plugins the named services need, and checks those services' settings.
- * A problem with another service's plugin or settings doesn't stop these from restarting.
- */
-export async function loadNeededPlugins(
-  names: string[],
-  config: WorkspaceConfig,
-  workspaceDir: string,
-  emit: (event: OrchestratorEvent) => void,
-): Promise<{ config: WorkspaceConfig; plugins: Map<string, Plugin> }> {
-  const types = new Set(names.map((name) => config.services[name].type));
-  const needed = Object.entries(config.plugins ?? {}).filter(([type]) => types.has(type));
-  const plugins = await loadPlugins(Object.fromEntries(needed), {
-    workspaceDir,
-    workspaceName: config.name,
-    logger: createLogger(emit),
-  });
-  return { config: await resolvePluginSettings(config, plugins, workspaceDir, names), plugins };
 }
 
 function createRestartEventHandler(workspaceDir: string): (event: OrchestratorEvent) => void {
