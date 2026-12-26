@@ -1,8 +1,5 @@
-import { resolve } from "node:path";
-import { format } from "node:util";
-import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
+import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
-import { Lo1Error } from "../errors";
 
 const debug = createLog("orchestrator");
 import { createLineBuffer } from "../output/line-buffer";
@@ -15,9 +12,7 @@ import {
   writeComposeFile,
   preprocessServiceComposeFiles,
   discoverExtraComposeServices,
-  extraComposeFile,
   extraComposeInitTasks,
-  usesComposeFile,
 } from "../compose/generate";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
@@ -29,17 +24,13 @@ import {
   type ComposeLogLine,
 } from "../runner/compose";
 import { loadPlugins } from "../plugin/loader";
-import { getMessage } from "../plugin/import";
-import { planServices, type ComposeFileServices } from "../plugin/plan";
-import type { ServicePlans } from "../compose/plan";
-import { resolvePluginSettings } from "../plugin/settings";
 import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
 import { trustCaddyCa as defaultTrustCaddyCa } from "../tls/setup";
-import { getAcmeConfig, verifyAcmeEnv, writeProxyDockerfile } from "../tls/acme";
-import { startService as defaultStartService, selectRunner, BUILTIN_TYPES } from "./service";
+import { getAcmeConfig, writeProxyDockerfile } from "../tls/acme";
+import { startService as defaultStartService } from "./service";
 import { writeState as defaultWriteState } from "./state";
-import { resolveServiceFilter } from "./filter";
+import { loadWorkspace, OrchestratorError, type LoadedWorkspace } from "./load";
 import { hydrateHandles } from "./stop";
 import { findPortConflicts, PortConflictError } from "../doctor/ports";
 import type {
@@ -52,13 +43,6 @@ import type {
   ServiceState,
 } from "./types";
 import type { ComposeContext, ServiceHandle } from "./service";
-
-export class OrchestratorError extends Lo1Error {
-  constructor(message: string) {
-    super(message, "OrchestratorError");
-    this.name = "OrchestratorError";
-  }
-}
 
 function checkAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -122,16 +106,6 @@ function createDefaultDeps(): OrchestratorDeps {
     initLogDir,
   };
 }
-
-type LoadedWorkspace = {
-  config: WorkspaceConfig;
-  dag: { layers: string[][] };
-  registry: EndpointRegistry;
-  plugins: Map<string, Plugin>;
-  /** The services in the `extraCompose` file. */
-  extraServices: string[];
-  composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
-};
 
 type GeneratedFiles = {
   composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
@@ -303,93 +277,6 @@ async function cleanupStaleWorkspace(
   await deps.removeState(workspaceDir);
 }
 
-/** Loads the config and its plugins, and checks them, without changing anything that's running. */
-async function loadWorkspace(
-  deps: OrchestratorDeps,
-  options: StartOptions,
-  workspaceDir: string,
-  emit: (event: OrchestratorEvent) => void,
-): Promise<LoadedWorkspace> {
-  emit({ kind: "phase", phase: "Loading config" });
-  let config = await deps.loadConfig(options.configPath);
-  config = applyModeOverride(config, options.modeOverride);
-  config = applyFilter(config, options.serviceFilter);
-  const acme = getAcmeConfig(config);
-  if (acme) verifyAcmeEnv(acme);
-
-  emit({ kind: "phase", phase: "Building dependency graph" });
-  const dag = deps.buildDag(config);
-  const registry = deps.buildEndpointRegistry(config);
-
-  emit({ kind: "phase", phase: "Loading plugins" });
-  const context: PluginContext = {
-    workspaceDir,
-    workspaceName: config.name,
-    logger: createLogger(emit),
-  };
-  const plugins = await deps.loadPlugins(config.plugins ?? {}, context);
-  validatePluginTypes(config, plugins);
-  config = await resolvePluginSettings(config, plugins, workspaceDir);
-  assertCanRun(config);
-
-  const ecFile = extraComposeFile(config);
-  const extraServices = ecFile ? await deps.discoverExtraComposeServices(ecFile, workspaceDir) : [];
-  const fileServices = await readComposeFileServices(deps, config, workspaceDir);
-  for (const name of extraServices) fileServices.set(name, "one in the extraCompose file");
-  const plans = await planServices(config, plugins, workspaceDir, fileServices);
-  const composeResult = deps.generateCompose(config, plans);
-  await checkPlannedContainers(deps, composeResult, plans, workspaceDir);
-  return { config, dag, registry, plugins, extraServices, composeResult };
-}
-
-/**
- * Checks that Compose accepts the containers plugins planned. With a file that it can't
- * read, neither `lo1 up` nor `lo1 down` could stop the workspace again.
- */
-async function checkPlannedContainers(
-  deps: OrchestratorDeps,
-  { yaml, projectName }: LoadedWorkspace["composeResult"],
-  plans: ServicePlans,
-  workspaceDir: string,
-): Promise<void> {
-  const planned = [...plans].filter(([, { run }]) => run.kind === "containers");
-  if (planned.length === 0) return;
-
-  try {
-    await deps.checkComposeYaml(yaml, { projectName, workspaceDir });
-  } catch (err) {
-    const names = planned.map(([name]) => `"${name}"`).join(", ");
-    throw new OrchestratorError(
-      `Couldn't check the generated Compose file, which has the containers that plugins ` +
-        `planned for ${names}: ${getMessage(err)}`,
-    );
-  }
-}
-
-/** The Compose services in services' own Compose files, with the file each is from. */
-async function readComposeFileServices(
-  deps: OrchestratorDeps,
-  config: WorkspaceConfig,
-  workspaceDir: string,
-): Promise<ComposeFileServices> {
-  const found: ComposeFileServices = new Map();
-  for (const [name, service] of Object.entries(config.services)) {
-    if (!service.compose || !usesComposeFile(service)) continue;
-    const file = resolve(workspaceDir, service.path, service.compose);
-    for (const composeService of await deps.discoverExtraComposeServices(file, workspaceDir)) {
-      found.set(composeService, `one in the Compose file of service "${name}"`);
-    }
-  }
-  return found;
-}
-
-/** Checks that each built-in service says what to run. */
-function assertCanRun(config: WorkspaceConfig): void {
-  for (const [name, service] of Object.entries(config.services)) {
-    if (service.mode !== "skip" && BUILTIN_TYPES.has(service.type)) selectRunner(name, service);
-  }
-}
-
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
   deps: OrchestratorDeps,
@@ -473,40 +360,6 @@ async function startInfrastructure(
   }
 
   return logsHandle;
-}
-
-export function applyModeOverride(
-  config: WorkspaceConfig,
-  mode?: "dev" | "container",
-): WorkspaceConfig {
-  if (!mode) return config;
-
-  const services: Record<string, (typeof config.services)[string]> = {};
-  for (const [name, service] of Object.entries(config.services)) {
-    services[name] = service.mode === "skip" ? service : { ...service, mode };
-  }
-  return { ...config, services };
-}
-
-function applyFilter(config: WorkspaceConfig, filter?: string[]): WorkspaceConfig {
-  if (!filter || filter.length === 0) return config;
-
-  const included = resolveServiceFilter(filter, config);
-  const services: Record<string, (typeof config.services)[string]> = {};
-  for (const [name, svc] of Object.entries(config.services)) {
-    if (included.has(name)) services[name] = svc;
-  }
-  return { ...config, services };
-}
-
-function validatePluginTypes(config: WorkspaceConfig, plugins: Map<string, Plugin>): void {
-  for (const [name, service] of Object.entries(config.services)) {
-    if (!BUILTIN_TYPES.has(service.type) && !plugins.has(service.type)) {
-      throw new OrchestratorError(
-        `Service "${name}" has type "${service.type}" but no matching plugin is declared`,
-      );
-    }
-  }
 }
 
 export function buildServiceState(handles: ServiceHandle[]): Record<string, ServiceState> {
@@ -595,15 +448,4 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
   }
 
   return allHandles;
-}
-
-export function createLogger(emit: (event: OrchestratorEvent) => void) {
-  return {
-    info: (msg: string, ...args: unknown[]) => emit({ kind: "phase", phase: format(msg, ...args) }),
-    warn: (msg: string, ...args: unknown[]) =>
-      emit({ kind: "error", message: format(msg, ...args) }),
-    error: (msg: string, ...args: unknown[]) =>
-      emit({ kind: "error", message: format(msg, ...args) }),
-    debug: () => {},
-  };
 }

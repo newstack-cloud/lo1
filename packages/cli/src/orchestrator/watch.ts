@@ -1,7 +1,7 @@
 import type { WatchSignal } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { toPluginService } from "../plugin/service";
-import { createLogger } from "./start";
+import { createLogger } from "./load";
 import { restartService, type RestartContext } from "./restart";
 import type { ServiceHandle } from "./service";
 

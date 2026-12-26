@@ -1,6 +1,7 @@
 import { describe, it, expect, mock } from "bun:test";
 import { resolve } from "node:path";
-import { createLogger, startWorkspace, OrchestratorError } from "../../src/orchestrator/start";
+import { createLogger, OrchestratorError } from "../../src/orchestrator/load";
+import { startWorkspace } from "../../src/orchestrator/start";
 import type { OrchestratorDeps, OrchestratorEvent, WorkspaceState } from "../../src/orchestrator/types";
 import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
 

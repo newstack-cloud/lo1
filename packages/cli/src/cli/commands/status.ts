@@ -5,7 +5,7 @@ import { readState } from "../../orchestrator/state";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { composePs, type ComposeServiceStatus } from "../../runner/compose";
 import { serviceUrl } from "../../proxy/domains";
-import { applyModeOverride } from "../../orchestrator/start";
+import { applyModeOverride } from "../../orchestrator/load";
 import type { ServiceState, WorkspaceState } from "../../orchestrator/types";
 import type { WorkspaceConfig } from "@lo1/sdk";
 
