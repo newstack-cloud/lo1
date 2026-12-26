@@ -1,5 +1,6 @@
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
+import { serviceAddress, type PlannedServices } from "./ports";
 
 const debug = createLog("discovery");
 
@@ -10,7 +11,8 @@ export type ServiceEndpoint = {
   internalUrl: string;
   externalUrl: string;
   proxyUrl: string;
-  mode: "dev" | "container" | "skip";
+  /** `dev` for a host process. */
+  mode: "dev" | "container";
 };
 
 export type EndpointRegistry = {
@@ -21,7 +23,10 @@ export function toEnvKey(name: string): string {
   return name.replaceAll("-", "_").toUpperCase();
 }
 
-export function buildEndpointRegistry(config: WorkspaceConfig): EndpointRegistry {
+export function buildEndpointRegistry(
+  config: WorkspaceConfig,
+  planned: PlannedServices = {},
+): EndpointRegistry {
   const endpoints = new Map<string, ServiceEndpoint>();
   const tld = config.proxy?.tld ?? "local";
   const tlsEnabled = config.proxy?.tls?.enabled === true;
@@ -30,19 +35,18 @@ export function buildEndpointRegistry(config: WorkspaceConfig): EndpointRegistry
   debug("buildEndpointRegistry: %d services", Object.keys(config.services).length);
 
   for (const [name, service] of Object.entries(config.services)) {
-    if (!service.port || service.mode === "skip") continue;
+    const address = serviceAddress(name, service, planned);
+    if (!address) continue;
 
-    // A dev-mode process listens on `port` directly; only a container's port is remapped.
-    const hostPort =
-      service.mode === "container" ? (service.hostPort ?? service.port) : service.port;
+    const { container, port, hostPort, mode } = address;
     endpoints.set(name, {
       name,
-      port: service.port,
+      port,
       hostPort,
-      internalUrl: `http://${name}:${service.port}`,
+      internalUrl: `http://${container}:${port}`,
       externalUrl: `http://localhost:${hostPort}`,
       proxyUrl: `${scheme}://${name}.${config.name}.${tld}`,
-      mode: service.mode,
+      mode,
     });
   }
 

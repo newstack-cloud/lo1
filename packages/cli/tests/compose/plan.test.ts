@@ -4,7 +4,13 @@ import { generateCompose } from "../../src/compose/generate";
 import type { ComposeService } from "../plugin-system/workspace";
 
 function makeConfig(services: Record<string, Partial<ServiceConfig>>): WorkspaceConfig {
-  const defaults = { type: "box", path: ".", mode: "dev", dependsOn: [], initTask: false } as const;
+  const defaults: ServiceConfig = {
+    type: "box",
+    path: ".",
+    mode: "dev",
+    dependsOn: [],
+    initTask: false,
+  };
   return {
     version: "1",
     name: "shop",

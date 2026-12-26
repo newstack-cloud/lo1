@@ -235,3 +235,22 @@ describe("generateCaddyfile with ACME", () => {
     expect(result.content).toContain("dns cloudflare {env.CF_API_TOKEN}");
   });
 });
+
+describe("generateCaddyfile, for a service that a plugin planned", () => {
+  it("should route and list its domain, though lo1.yaml gives no port", () => {
+    const config: WorkspaceConfig = {
+      version: "1",
+      name: "shop",
+      services: {
+        db: { type: "postgres", path: ".", mode: "dev", dependsOn: [], initTask: false },
+      },
+    };
+
+    const { content, domains } = generateCaddyfile(config, {
+      db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+    });
+
+    expect(content).toContain("reverse_proxy db:5432");
+    expect(domains).toEqual(["db.shop.local"]);
+  });
+});

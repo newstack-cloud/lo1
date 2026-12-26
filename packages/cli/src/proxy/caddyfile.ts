@@ -1,6 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AcmeConfig, WorkspaceConfig } from "@lo1/sdk";
+import { serviceAddress, type PlannedServices } from "../discovery/ports";
+import { HOST_GATEWAY } from "../discovery/registry";
 import { collectDomains } from "./domains";
 import {
   getAcmeConfig,
@@ -42,13 +44,16 @@ type SiteBlock = {
   useAcme: boolean;
 };
 
-export function generateCaddyfile(config: WorkspaceConfig): CaddyfileResult {
+export function generateCaddyfile(
+  config: WorkspaceConfig,
+  planned: PlannedServices = {},
+): CaddyfileResult {
   const tld = config.proxy?.tld ?? "local";
   const baseDomain = `${config.name}.${tld}`;
   const tlsEnabled = config.proxy?.tls?.enabled === true;
   const acme = getAcmeConfig(config);
 
-  const routeMap = buildRouteMap(config, baseDomain);
+  const routeMap = buildRouteMap(config, baseDomain, planned);
   const blocks = buildSiteBlocks(routeMap, acme);
 
   const internalDomains: string[] = [];
@@ -60,7 +65,7 @@ export function generateCaddyfile(config: WorkspaceConfig): CaddyfileResult {
   const globalOptions = renderGlobalOptions(acme);
   const sections = globalOptions.length > 0 ? [globalOptions.join("\n"), ...rendered] : rendered;
   const content = sections.join("\n\n") + "\n";
-  const domains = collectDomains(config);
+  const domains = collectDomains(config, planned);
 
   debug(
     "generateCaddyfile: %d blocks, tls=%s, mode=%s, %d domains",
@@ -72,16 +77,19 @@ export function generateCaddyfile(config: WorkspaceConfig): CaddyfileResult {
   return { content, domains, internalDomains };
 }
 
-function buildRouteMap(config: WorkspaceConfig, baseDomain: string): Map<string, RouteEntry[]> {
+function buildRouteMap(
+  config: WorkspaceConfig,
+  baseDomain: string,
+  planned: PlannedServices,
+): Map<string, RouteEntry[]> {
   const routeMap = new Map<string, RouteEntry[]>();
 
   for (const [name, service] of Object.entries(config.services)) {
-    if (service.mode === "skip" || !service.port) continue;
+    const address = serviceAddress(name, service, planned);
+    if (!address) continue;
 
-    const upstream =
-      service.mode === "container"
-        ? `${name}:${service.port}`
-        : `host.docker.internal:${service.port}`;
+    const host = address.mode === "container" ? address.container : HOST_GATEWAY;
+    const upstream = `${host}:${address.port}`;
 
     addRoute(routeMap, `${name}.${baseDomain}`, { type: "reverse_proxy", upstream });
 
