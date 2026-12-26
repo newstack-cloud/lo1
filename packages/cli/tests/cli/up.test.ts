@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -10,11 +11,14 @@ import {
   formatReadySummary,
   recordedHandle,
   recordReplacement,
+  shutDownOnSignals,
   startWatching,
   sudoReasons,
   teardown,
 } from "../../src/cli/commands/up";
 import type { PlannedServices } from "../../src/discovery/ports";
+import { startProcess } from "../../src/runner/process";
+import type { ServiceHandle } from "../../src/orchestrator/service";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
 import { readState, writeState } from "../../src/orchestrator/state";
 
@@ -226,6 +230,82 @@ describe("teardown", () => {
     expect(events).toEqual([]);
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("should say so when shutting down fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-teardown-"));
+    const events: OrchestratorEvent[] = [];
+    try {
+      const failing: ServiceHandle = {
+        serviceName: "api",
+        type: "process",
+        running: true,
+        stop: () => Promise.reject(new Error("not permitted")),
+      };
+      await writeState(
+        { workspaceName: "shop", projectName: "lo1-shop", fileArgs: [], workspaceDir: dir, services: {} },
+        dir,
+      );
+
+      await teardown({
+        workspaceDir: dir,
+        loaded: true,
+        handles: [failing],
+        skipTeardown: false,
+        clean: false,
+        onEvent: (event) => events.push(event),
+      });
+
+      expect(events).toContainEqual({
+        kind: "error",
+        message: "Shutting down failed: not permitted. Run lo1 down to clean up",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("should stop only host processes with --skip-teardown, and take them out of the state", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-teardown-"));
+    const stopped: string[] = [];
+    const handle = (serviceName: string, type: ServiceHandle["type"]): ServiceHandle => ({
+      serviceName,
+      type,
+      running: true,
+      stop: async () => void stopped.push(serviceName),
+    });
+    const state = {
+      workspaceName: "shop",
+      projectName: "lo1-shop",
+      fileArgs: [],
+      workspaceDir: dir,
+      services: { db: { runner: "compose" as const } },
+    };
+    // `lo1 restart` started this one from another terminal, so only the state file has it.
+    const restarted = startProcess({ serviceName: "web", command: "sleep 30", cwd: dir, env: {} });
+    try {
+      const processes = {
+        api: { runner: "process" as const, pid: 99_999_999 },
+        web: { runner: "process" as const, pid: restarted.pid },
+      };
+      await writeState({ ...state, services: { ...state.services, ...processes } }, dir);
+
+      await teardown({
+        workspaceDir: dir,
+        loaded: true,
+        handles: [handle("api", "process"), handle("db", "compose")],
+        skipTeardown: true,
+        clean: false,
+        onEvent: () => {},
+      });
+
+      expect(stopped).toEqual(["api"]);
+      expect(restarted.running).toBe(false);
+      expect(await readState(dir)).toEqual(state);
+    } finally {
+      await restarted.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("startWatching", () => {
@@ -299,5 +379,32 @@ describe("lo1 up", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("shutDownOnSignals", () => {
+  function listen() {
+    const controller = new AbortController();
+    const signals = new EventEmitter();
+    const output = new EventEmitter();
+    shutDownOnSignals(controller, signals as NodeJS.Process, [output as NodeJS.WriteStream]);
+    return { controller, signals, output };
+  }
+
+  it.each(["SIGINT", "SIGTERM", "SIGQUIT", "SIGHUP"])("should shut down on %s", (name) => {
+    const { controller, signals } = listen();
+
+    signals.emit(name);
+
+    expect(controller.signal.aborted).toBe(true);
+  });
+
+  it("should shut down when what its output is piped to has closed", () => {
+    const { controller, output } = listen();
+
+    // Without a listener, this throws.
+    output.emit("error", new Error("EPIPE"));
+
+    expect(controller.signal.aborted).toBe(true);
   });
 });

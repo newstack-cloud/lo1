@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeState, readState, removeState } from "../../src/orchestrator/state";
@@ -41,6 +41,21 @@ describe("state", () => {
 
       const raw = await readFile(join(dir, ".lo1", "state.json"), "utf-8");
       expect(raw).toBeTruthy();
+    });
+
+    it("should replace the file in one step, so that nothing reads it half written", async () => {
+      await writeState(sampleState, dir);
+      const reader = await open(join(dir, ".lo1", "state.json"));
+      try {
+        await writeState({ ...sampleState, workspaceName: "renamed" }, dir);
+
+        // Writing into the same file would have changed what this reader sees.
+        expect(JSON.parse(await reader.readFile("utf-8"))).toEqual(sampleState);
+        expect((await readState(dir))?.workspaceName).toBe("renamed");
+        expect(await readdir(join(dir, ".lo1"))).toEqual(["state.json"]);
+      } finally {
+        await reader.close();
+      }
     });
   });
 

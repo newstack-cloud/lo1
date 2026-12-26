@@ -502,6 +502,22 @@ describe("startService", () => {
     );
   });
 
+  it("should wait for a started service to be saved before it waits for it to be ready", async () => {
+    const calls: string[] = [];
+    const config = makeConfig({ api: { readinessProbe: "http://localhost:3000" } });
+    const deps = makeDeps({ waitForReady: mock(async () => void calls.push("ready")) });
+    const onStarted = async ({ serviceName }: { serviceName: string }) => {
+      calls.push(`saving ${serviceName}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      calls.push(`saved ${serviceName}`);
+    };
+    const options = makeOptions({ serviceConfig: config.services.api, config, onStarted });
+
+    await startService(options, deps);
+
+    expect(calls).toEqual(["saving api", "saved api", "ready"]);
+  });
+
   it("should stop the process when its postStart hook fails", async () => {
     const config = makeConfig({ api: { hooks: { postStart: "exit 3" } } });
     const deps = makeDeps({ executeHook: mock(() => Promise.reject(new Error("exit 3"))) });

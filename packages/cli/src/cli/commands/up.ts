@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { spawn } from "node:child_process";
 import { platform } from "node:os";
 import { buildServiceState, startWorkspace } from "../../orchestrator/start";
-import { hydrateHandles, stopWorkspace } from "../../orchestrator/stop";
+import { hydrateHandles, stopHostProcesses, stopWorkspace } from "../../orchestrator/stop";
 import { watchPluginServices, type WatchHandle } from "../../orchestrator/watch";
 import { withWorkspaceLock } from "../../orchestrator/lock";
 import { readState, writeState } from "../../orchestrator/state";
@@ -111,6 +111,24 @@ async function acquireSudo(loaded: LoadedServices): Promise<void> {
   console.error();
 }
 
+/**
+ * Shuts down on Ctrl+C, Ctrl+\, a request to stop, or when the terminal closes. Except on
+ * Windows, services are in process groups of their own, so none of these reach them: if lo1
+ * just ended, they'd be left running.
+ */
+export function shutDownOnSignals(
+  controller: AbortController,
+  signals: Pick<NodeJS.Process, "on"> = process,
+  outputs: Pick<NodeJS.WriteStream, "on">[] = [process.stdout, process.stderr],
+): void {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGQUIT", "SIGHUP"] as const) {
+    signals.on(signal, () => controller.abort());
+  }
+  // The terminal, or what the output is piped to, can go first. Writing to it is then an error,
+  // which would end lo1 before it has stopped anything if nothing listened for it.
+  for (const output of outputs) output.on("error", () => controller.abort());
+}
+
 function waitForShutdownSignal(controller: AbortController): Promise<void> {
   if (controller.signal.aborted) return Promise.resolve();
 
@@ -143,24 +161,30 @@ export async function teardown(opts: TeardownOptions): Promise<void> {
   if (!opts.loaded) return;
   opts.logsHandle?.kill();
 
-  if (opts.skipTeardown) {
-    opts.onEvent({
-      kind: "phase",
-      phase: "Skipping teardown (--skip-teardown). Run lo1 down to clean up.",
-    });
-    return;
-  }
-
-  opts.onEvent({ kind: "phase", phase: "Shutting down..." });
   try {
+    if (opts.skipTeardown) {
+      // Only containers are left running, as the option says.
+      await stopHostProcesses(opts.workspaceDir, opts.handles);
+      opts.onEvent({
+        kind: "phase",
+        phase: "Skipping teardown (--skip-teardown). Run lo1 down to clean up.",
+      });
+      return;
+    }
+
+    opts.onEvent({ kind: "phase", phase: "Shutting down..." });
     await stopWorkspace({
       workspaceDir: opts.workspaceDir,
       handles: opts.handles,
       clean: opts.clean,
       onEvent: opts.onEvent,
     });
-  } catch {
-    // Best-effort shutdown
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    opts.onEvent({
+      kind: "error",
+      message: `Shutting down failed: ${message}. Run lo1 down to clean up`,
+    });
   }
 }
 
@@ -241,8 +265,7 @@ export const upCommand = new Command("up")
     const clean = options.clean === true;
     const controller = new AbortController();
 
-    process.on("SIGINT", () => controller.abort());
-    process.on("SIGTERM", () => controller.abort());
+    shutDownOnSignals(controller);
 
     const serviceFilter = options.services
       ? (options.services as string).split(",").map((s: string) => s.trim())

@@ -4,7 +4,7 @@ import { platform } from "node:os";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { followLines } from "../output/line-buffer";
-import { signalProcessTree } from "./process-tree";
+import { isGroupAlive, stopProcessTree } from "./process-tree";
 
 const debug = createLog("runner:process");
 
@@ -29,8 +29,8 @@ export type ProcessRunnerOptions = {
   env: Record<string, string>;
   onOutput?: (line: OutputLine) => void;
   /**
-   * Run the process in its own process group with stdout and stderr appended
-   * to this file, so it can keep running after lo1 exits (`lo1 up --detach`).
+   * Append stdout and stderr to this file, so that the process can keep running after
+   * lo1 exits (`lo1 up --detach`).
    * onOutput is not called in this mode.
    */
   logFile?: string;
@@ -88,6 +88,15 @@ function getShellArgs(command: string): { cmd: string; args: string[] } {
 }
 
 const DEFAULT_STOP_TIMEOUT = 5000;
+const EXIT_WAIT_MS = 500;
+
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  return Promise.race([promise.then(() => true), timeout]).finally(() => clearTimeout(timer));
+}
 
 export function startProcess(
   options: ProcessRunnerOptions,
@@ -104,22 +113,27 @@ export function startProcess(
   const isDetached = options.logFile !== undefined;
   const child = options.logFile
     ? spawnDetached(spawnFn, cmd, args, { ...options, logFile: options.logFile, env: mergedEnv })
-    : spawnFn(cmd, args, { cwd: options.cwd, env: mergedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    : spawnFn(cmd, args, {
+        cwd: options.cwd,
+        env: mergedEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        // Its own process group, so that lo1 can stop everything the command starts. It also
+        // keeps Ctrl+C for lo1, which runs preStop hooks before it stops anything. Not on
+        // Windows, where this would open a console window, so Ctrl+C still reaches services.
+        detached: platform() !== "win32",
+      });
   debug("startProcess: pid=%d detached=%s", child.pid, isDetached);
 
-  const sendSignal = (signal: NodeJS.Signals) => {
-    if (isDetached && child.pid !== undefined) {
-      try {
-        signalProcessTree(child.pid, signal);
-      } catch {
-        // Already exited
-      }
-      return;
-    }
-    child.kill(signal);
-  };
-
   let isRunning = true;
+  let hasLeftovers = false;
+  /**
+   * Whether the command, or anything it left in its group, is running. Once the group is gone
+   * it isn't looked for again, as something else could have its id by then.
+   */
+  const isAnythingRunning = () => {
+    hasLeftovers &&= child.pid !== undefined && isGroupAlive(child.pid);
+    return isRunning || hasLeftovers;
+  };
 
   const makeOutputLine = (stream: "stdout" | "stderr", text: string): OutputLine => ({
     service: options.serviceName,
@@ -141,32 +155,27 @@ export function startProcess(
       isRunning = false;
       resolve(null);
     });
+
     child.on("close", (code) => {
       debug("process closed: pid=%d exit=%d", child.pid, code);
       isRunning = false;
+      hasLeftovers = platform() !== "win32";
+      isAnythingRunning();
       resolve(code);
     });
   });
 
   const stop = async (timeoutMs = DEFAULT_STOP_TIMEOUT): Promise<number | null> => {
-    if (!isRunning) return exitPromise;
+    if (!isAnythingRunning() || child.pid === undefined) return exitPromise;
 
-    if (platform() === "win32") {
-      sendSignal("SIGKILL");
-    } else {
-      sendSignal("SIGTERM");
+    await stopProcessTree(child.pid, timeoutMs);
+    if (await settlesWithin(exitPromise, EXIT_WAIT_MS)) return exitPromise;
 
-      const timer = setTimeout(() => {
-        if (isRunning) sendSignal("SIGKILL");
-      }, timeoutMs);
-
-      return exitPromise.then((code) => {
-        clearTimeout(timer);
-        return code;
-      });
-    }
-
-    return exitPromise;
+    // Something that left the group can still hold the output open, which delays "close".
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    // What lo1 isn't allowed to stop, such as a command run with sudo, never exits.
+    return (await settlesWithin(exitPromise, EXIT_WAIT_MS)) ? exitPromise : null;
   };
 
   return {
@@ -175,7 +184,7 @@ export function startProcess(
       return child.pid;
     },
     get running() {
-      return isRunning;
+      return isAnythingRunning();
     },
     stop,
     exitPromise,

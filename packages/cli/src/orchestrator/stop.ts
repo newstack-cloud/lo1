@@ -12,9 +12,13 @@ import {
 } from "../discovery/registry";
 import { composeDown, removeComposeNetwork } from "../runner/compose";
 import { networkId } from "../compose/generate";
-import { stopProcessTree } from "../runner/process-tree";
+import { isTreeAlive, stopProcessTree } from "../runner/process-tree";
 import { executeHook } from "../hooks/executor";
-import { readState as defaultReadState, removeState as defaultRemoveState } from "./state";
+import {
+  readState as defaultReadState,
+  removeState as defaultRemoveState,
+  writeState,
+} from "./state";
 import type { ServiceHandle } from "./service";
 import type {
   OrchestratorDeps,
@@ -128,6 +132,28 @@ function untrackedProcessHandles(
   );
 }
 
+/**
+ * Stops the host processes and leaves the containers running. A later `lo1 down` reads the
+ * state file, so those that stopped are taken out: something else could have their pids then.
+ */
+export async function stopHostProcesses(
+  workspaceDir: string,
+  handles: ServiceHandle[] = [],
+): Promise<void> {
+  const state = await defaultReadState(workspaceDir);
+  const recorded = state ? untrackedProcessHandles(state, handles, undefined) : [];
+  const processes = [...handles, ...recorded].filter(({ type }) => type === "process");
+  await Promise.all(processes.map((handle) => handle.stop()));
+
+  // Read again, as `lo1 restart` may have recorded a new process while the old ones stopped.
+  const latest = await defaultReadState(workspaceDir);
+  if (!latest) return;
+  const remaining = Object.entries(latest.services).filter(
+    ([, { runner, pid }]) => runner !== "process" || (pid !== undefined && isTreeAlive(pid)),
+  );
+  await writeState({ ...latest, services: Object.fromEntries(remaining) }, workspaceDir);
+}
+
 type StopServicesContext = Omit<ServicePreStopContext, "handle" | "config" | "registry"> & {
   config: WorkspaceConfig | null;
   plannedServices?: PlannedServices;
@@ -166,12 +192,31 @@ export async function stopWorkspace(
 
   emit({ kind: "phase", phase: "Reading workspace state" });
   const state = await deps.readState(workspaceDir);
-  if (!state) {
+  if (!state && !options.handles?.length) {
     emit({ kind: "phase", phase: "No running workspace found" });
     return;
   }
 
   const config = await deps.loadConfig().catch(() => null);
+  const servicesContext = {
+    config,
+    workspaceDir,
+    plannedServices: state?.plannedServices,
+    pluginEnvVars: state?.pluginEnvVars ?? {},
+    executeHook: deps.executeHook,
+    emit,
+    signal: options.signal,
+  };
+
+  if (!state) {
+    // Such as when .lo1 was deleted while `lo1 up` was running.
+    emit({
+      kind: "error",
+      message: "The state file is missing, so shared infrastructure may be left running",
+    });
+    await stopServiceHandles(options.handles ?? [], servicesContext);
+    return;
+  }
 
   if (config?.hooks?.preStop) {
     emit({ kind: "phase", phase: "Running preStop hook" });
@@ -194,15 +239,7 @@ export async function stopWorkspace(
     : hydrateHandles(state, deps.exec);
   debug("stopWorkspace: %d handles to stop", handles.length);
 
-  await stopServiceHandles(handles, {
-    config,
-    workspaceDir,
-    plannedServices: state.plannedServices,
-    pluginEnvVars: state.pluginEnvVars ?? {},
-    executeHook: deps.executeHook,
-    emit,
-    signal: options.signal,
-  });
+  await stopServiceHandles(handles, servicesContext);
 
   const phase = options.clean
     ? "Removing infrastructure (volumes + orphans)"
