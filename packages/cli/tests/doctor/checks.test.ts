@@ -32,6 +32,7 @@ function makeDeps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
     exec: healthyExec,
     nodeVersion: "24.14.0",
     loadConfig: async () => config,
+    loadPlannedServices: async () => ({}),
     configExists: async () => true,
     isWorkspaceRunning: async () => false,
     readHostsFile: async () => "127.0.0.1 localhost\n127.0.0.1 api.shop.local\n",
@@ -108,6 +109,34 @@ describe("runDoctor", () => {
       status: "warn",
       message: "1 of 1 domain(s) are not in the hosts file yet",
     });
+  });
+
+  it("should check the ports and domains that plugins plan", async () => {
+    const db = { ...config.services.api, type: "postgres", port: undefined };
+    const results = await runDoctor(
+      makeDeps({
+        loadConfig: async () => ({ ...config, services: { db } }),
+        loadPlannedServices: async () => ({
+          db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+        }),
+        probePort: async (port) => port === 15432,
+      }),
+    );
+
+    expect(byId(results, "ports")[0].message).toContain('Port 15432 is already in use, but service "db"');
+    expect(byId(results, "hosts")[0].message).toContain("1 of 1 domain(s) are not in the hosts file");
+  });
+
+  it("should fail when a plugin can't plan, without saying that ports are free", async () => {
+    const loadPlannedServices = () => Promise.reject(new Error("no databases listed"));
+
+    const results = await runDoctor(makeDeps({ loadPlannedServices }));
+
+    expect(byId(results, "plugins")).toMatchObject([
+      { status: "fail", message: "no databases listed" },
+    ]);
+    expect(byId(results, "ports")).toEqual([]);
+    expect(byId(results, "hosts")).toEqual([]);
   });
 
   it("should warn and skip workspace checks without a lo1.yaml", async () => {

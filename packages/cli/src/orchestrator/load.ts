@@ -94,6 +94,25 @@ export async function loadNeededPlugins(
 }
 
 /**
+ * Asks plugins where their services will listen, for commands that need to know before
+ * `lo1 up` has run. Loads nothing when no plugin provides a service.
+ */
+export async function loadPlannedServices(
+  config: WorkspaceConfig,
+  workspaceDir: string,
+  emit: (event: OrchestratorEvent) => void,
+): Promise<PlannedServices> {
+  const names = Object.entries(config.services)
+    .filter(([, { type, mode }]) => mode !== "skip" && !BUILTIN_TYPES.has(type))
+    .map(([name]) => name);
+  if (names.length === 0) return {};
+
+  const loaded = await loadNeededPlugins(names, config, workspaceDir, emit);
+  validatePluginTypes(config, loaded.plugins, names);
+  return toPlannedServices(await planServices(loaded.config, loaded.plugins, workspaceDir));
+}
+
+/**
  * Checks that Compose accepts the containers plugins planned. With a file that it can't
  * read, neither `lo1 up` nor `lo1 down` could stop the workspace again.
  */
@@ -165,11 +184,16 @@ function applyFilter(config: WorkspaceConfig, filter?: string[]): WorkspaceConfi
   return { ...config, services };
 }
 
-function validatePluginTypes(config: WorkspaceConfig, plugins: Map<string, Plugin>): void {
-  for (const [name, service] of Object.entries(config.services)) {
-    if (!BUILTIN_TYPES.has(service.type) && !plugins.has(service.type)) {
+function validatePluginTypes(
+  config: WorkspaceConfig,
+  plugins: Map<string, Plugin>,
+  names = Object.keys(config.services),
+): void {
+  for (const name of names) {
+    const { type } = config.services[name];
+    if (!BUILTIN_TYPES.has(type) && !plugins.has(type)) {
       throw new OrchestratorError(
-        `Service "${name}" has type "${service.type}" but no matching plugin is declared`,
+        `Service "${name}" has type "${type}" but no matching plugin is declared`,
       );
     }
   }

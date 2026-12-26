@@ -3,7 +3,11 @@ import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../config/loader";
+import type { PlannedServices } from "../discovery/ports";
+import { loadPlannedServices } from "../orchestrator/load";
 import { readState } from "../orchestrator/state";
+import { writeEventToStderr } from "../output/format";
+import { getMessage } from "../plugin/import";
 import { collectDomains } from "../proxy/domains";
 import { getHostsFilePath } from "../hosts/index";
 import { getAcmeConfig, isAcmeTls, verifyAcmeEnv } from "../tls/acme";
@@ -26,6 +30,8 @@ export type DoctorDeps = {
   exec: ExecFn;
   nodeVersion: string;
   loadConfig: () => Promise<WorkspaceConfig>;
+  /** Asks plugins where their services will listen. */
+  loadPlannedServices: (config: WorkspaceConfig, workspaceDir: string) => Promise<PlannedServices>;
   configExists: () => Promise<boolean>;
   isWorkspaceRunning: (workspaceDir: string) => Promise<boolean>;
   readHostsFile: () => Promise<string>;
@@ -42,6 +48,7 @@ export function createDefaultDoctorDeps(configPath = "lo1.yaml"): DoctorDeps {
     exec: promisify(execFile),
     nodeVersion: process.versions.node,
     loadConfig: () => loadWorkspaceConfig(configPath),
+    loadPlannedServices: (config, dir) => loadPlannedServices(config, dir, writeEventToStderr),
     configExists: () =>
       readFile(configPath).then(
         () => true,
@@ -177,6 +184,7 @@ export async function checkBrowserTrust(
 
 export async function checkPorts(
   config: WorkspaceConfig,
+  planned: PlannedServices,
   probe: PortProbe,
   workspaceRunning: boolean,
 ): Promise<CheckResult[]> {
@@ -190,7 +198,7 @@ export async function checkPorts(
     ];
   }
 
-  const conflicts = await findPortConflicts(config, {}, probe);
+  const conflicts = await findPortConflicts(config, planned, probe);
   if (conflicts.length === 0) {
     return [{ id: "ports", status: "ok", message: "All ports lo1 needs are free" }];
   }
@@ -204,10 +212,11 @@ export async function checkPorts(
 
 export async function checkHosts(
   config: WorkspaceConfig,
+  planned: PlannedServices,
   readHostsFile: () => Promise<string>,
 ): Promise<CheckResult | null> {
   if (config.proxy?.enabled === false) return null;
-  const domains = collectDomains(config);
+  const domains = collectDomains(config, planned);
   if (domains.length === 0) return null;
 
   let content: string;
@@ -261,17 +270,43 @@ async function checkWorkspace(deps: DoctorDeps, workspaceDir: string): Promise<C
   const results: CheckResult[] = [
     { id: "config", status: "ok", message: `lo1.yaml is valid (workspace "${config.name}")` },
   ];
-  const running = await deps.isWorkspaceRunning(workspaceDir);
-  results.push(...(await checkPorts(config, deps.probePort, running)));
+  results.push(...(await checkAddresses(config, deps, workspaceDir)));
 
   const optional = [
-    await checkHosts(config, deps.readHostsFile),
     checkAcme(config, deps.env),
     await checkBrowserTrust(config, deps.exec, deps.platform),
   ];
   for (const result of optional) if (result) results.push(result);
 
   return results;
+}
+
+/** Checks the ports and domains that services need, which plugins decide for theirs. */
+async function checkAddresses(
+  config: WorkspaceConfig,
+  deps: DoctorDeps,
+  workspaceDir: string,
+): Promise<CheckResult[]> {
+  let planned: PlannedServices;
+  try {
+    planned = await deps.loadPlannedServices(config, workspaceDir);
+  } catch (err) {
+    return [
+      {
+        id: "plugins",
+        status: "fail",
+        message: getMessage(err),
+        fix: "Fix this and run lo1 doctor again to check ports and the hosts file",
+      },
+    ];
+  }
+
+  const running = await deps.isWorkspaceRunning(workspaceDir);
+  const hosts = await checkHosts(config, planned, deps.readHostsFile);
+  return [
+    ...(await checkPorts(config, planned, deps.probePort, running)),
+    ...(hosts ? [hosts] : []),
+  ];
 }
 
 export async function runDoctor(deps: DoctorDeps, workspaceDir = "."): Promise<CheckResult[]> {

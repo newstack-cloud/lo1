@@ -19,8 +19,9 @@ const SERVICE_PALETTE = [
 
 export type EventFormatter = (event: OrchestratorEvent) => string | null;
 
-export function createEventFormatter(): EventFormatter {
-  const useColor = process.stdout.isTTY === true;
+/** `stream` is where the text will go, which decides whether to colour it. */
+export function createEventFormatter(stream: { isTTY?: boolean } = process.stdout): EventFormatter {
+  const useColor = stream.isTTY === true;
   const serviceColors = new Map<string, string>();
   let colorIdx = 0;
 
@@ -56,4 +57,10 @@ export function createEventFormatter(): EventFormatter {
         return `${color(RED, "[error]")} ${event.message}`;
     }
   };
+}
+
+/** For commands whose stdout is their result, such as a hosts block or JSON. */
+export function writeEventToStderr(event: OrchestratorEvent): void {
+  const message = createEventFormatter(process.stderr)(event);
+  if (message) process.stderr.write(message.trimEnd() + "\n");
 }

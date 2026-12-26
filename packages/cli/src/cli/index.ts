@@ -45,6 +45,14 @@ export function formatErrorForOutput(err: unknown, json: boolean): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Exits once all output is written: `process.exit()` alone can cut off what's piped. */
+function exitAfterOutput(): void {
+  // An empty write's callback runs after everything written before it.
+  process.stdout.write("", () => {
+    process.stderr.write("", () => process.exit());
+  });
+}
+
 if (import.meta.main) {
   try {
     await program.parseAsync();
@@ -56,5 +64,10 @@ if (import.meta.main) {
       console.error(formatErrorForOutput(err, false));
     }
     process.exitCode = 1;
+  }
+
+  // These load plugins only to read their plans, and one could leave a timer running.
+  if (["hosts", "doctor"].includes(program.args[0])) {
+    exitAfterOutput();
   }
 }
