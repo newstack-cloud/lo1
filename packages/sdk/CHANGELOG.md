@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0](https://github.com/newstack-cloud/lo1/compare/sdk/v0.5.1...sdk/v0.6.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk:** `ServiceConfig["plugin"]` can now be a string, the path of a settings module, so code that reads it as an object has to check for one first. Existing `lo1.yaml` files don't need to change.
+* contributeCompose, configureContainer, provisionInfra, seedData and watchForChanges are removed from Plugin, with their types. Return `api: 1` and a plan() function instead, use prepare() to provision and seed, and use watch() to restart on changes. A plugin no longer has a name; its type is the key it is declared under in lo1.yaml.
+
+### Features
+
+* replace the plugin API with one that describes what a service runs ([2ae9b44](https://github.com/newstack-cloud/lo1/commit/2ae9b443f8dfbfe608bd55fc58d0053df3f79d60))
+* **sdk:** let a service leave out its path and keep its plugin settings in a file ([99ecdfc](https://github.com/newstack-cloud/lo1/commit/99ecdfc0110349b5159a1f8b191fd81db6dd71de))
+
+
+### Bug Fixes
+
+* **cli:** keep lo1 and its services running when a watch or restart fails ([f2d4a19](https://github.com/newstack-cloud/lo1/commit/f2d4a19a981aff680cfdf31270a66f22e7318337))
+
 ## [0.5.1](https://github.com/newstack-cloud/lo1/compare/sdk/v0.5.0...sdk/v0.5.1) (2026-11-18)
 
 
