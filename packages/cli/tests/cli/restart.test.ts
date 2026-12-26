@@ -99,7 +99,7 @@ describe("assertCanRestart", () => {
   afterEach(() => rm(dir, { recursive: true, force: true }));
 
   it("should accept a run that hasn't changed", async () => {
-    await assertCanRestart(state, dir, signal);
+    await expect(assertCanRestart(state, dir, signal)).resolves.toBeUndefined();
   });
 
   it("should refuse when lo1 up has replaced the run", async () => {
