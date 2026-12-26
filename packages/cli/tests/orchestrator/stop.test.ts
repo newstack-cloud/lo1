@@ -92,6 +92,36 @@ describe("stopWorkspace", () => {
     expect(command).toBe("echo bye");
   });
 
+  it("should report a workspace preStop hook that fails, and still shut everything down", async () => {
+    const deps = makeDeps({
+      loadConfig: mock(() =>
+        Promise.resolve({
+          version: "1" as const,
+          name: "my-platform",
+          services: {},
+          hooks: { preStop: "exit 1" },
+        }),
+      ),
+      executeHook: mock(() => Promise.reject(new Error("exited with code 1"))),
+    });
+    const stop = mock(() => Promise.resolve());
+    const handle: ServiceHandle = { serviceName: "web", type: "process", running: true, stop };
+    const events: OrchestratorEvent[] = [];
+
+    await stopWorkspace(
+      { workspaceDir: "/workspace", handles: [handle], onEvent: (event) => events.push(event) },
+      deps,
+    );
+
+    expect(events).toContainEqual({
+      kind: "error",
+      message: "The workspace's preStop hook failed: exited with code 1",
+    });
+    expect(stop).toHaveBeenCalled();
+    expect(deps.composeDown).toHaveBeenCalled();
+    expect(deps.removeState).toHaveBeenCalled();
+  });
+
   it("should run a service's preStop hook in its directory before stopping it", async () => {
     const calls: string[] = [];
     const deps = makeDeps({
