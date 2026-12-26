@@ -3,7 +3,7 @@ import { join, resolve, isAbsolute } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
-import { serviceAddress } from "../discovery/ports";
+import { serviceAddress, toPlannedServices, type PlannedServices } from "../discovery/ports";
 import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
@@ -76,7 +76,7 @@ export function generateCompose(
   const pluginEnvVars: Record<string, string> = {};
   const infraServices: string[] = [];
 
-  const envFor = containerEnvBuilder(config, pluginEnvVars);
+  const envFor = containerEnvBuilder(config, pluginEnvVars, toPlannedServices(plans));
   const appServices = [
     ...addContainerServices(doc, config, plans, envFor),
     ...addPlannedServices(doc, config, plans, envFor),
@@ -113,8 +113,9 @@ type ContainerEnvBuilder = (name: string, service: ServiceConfig) => Record<stri
 export function containerEnvBuilder(
   config: WorkspaceConfig,
   pluginEnvVars: Record<string, string>,
+  planned: PlannedServices = {},
 ): ContainerEnvBuilder {
-  const registry = buildEndpointRegistry(config);
+  const registry = buildEndpointRegistry(config, planned);
   return (name, service) =>
     buildServiceEnv(name, service, config, registry, pluginEnvVars, "container");
 }
@@ -408,18 +409,19 @@ export async function preprocessServiceComposeFiles(
   config: WorkspaceConfig,
   workspaceDir = ".",
   pluginEnvVars: Record<string, string> = {},
+  planned: PlannedServices = {},
 ): Promise<void> {
   const lo1Dir = join(workspaceDir, ".lo1");
   await mkdir(lo1Dir, { recursive: true });
-  const envFor = containerEnvBuilder(config, pluginEnvVars);
+  const envFor = containerEnvBuilder(config, pluginEnvVars, planned);
 
   for (const [name, service] of Object.entries(config.services)) {
     if (!service.compose || !usesComposeFile(service)) continue;
 
-    const composeFilePath = resolve(service.path, service.compose);
+    const composeFilePath = resolve(workspaceDir, service.path, service.compose);
     const raw = await readFile(composeFilePath, "utf-8");
     const doc = parseYaml(raw) as ParsedComposeDoc;
-    const serviceDir = resolve(service.path);
+    const serviceDir = resolve(workspaceDir, service.path);
 
     for (const svc of Object.values(doc.services ?? {})) {
       resolveComposePaths(svc, serviceDir);

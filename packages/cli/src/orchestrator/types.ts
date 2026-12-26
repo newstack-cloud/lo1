@@ -1,4 +1,5 @@
 import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
+import type { PlannedServices } from "../discovery/ports";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { DagResult } from "../dag/index";
 import type { ComposeResult } from "../compose/generate";
@@ -34,10 +35,10 @@ export type OrchestratorDeps = {
     context: PluginContext,
   ) => Promise<Map<string, Plugin>>;
   buildDag: (config: WorkspaceConfig) => DagResult;
-  buildEndpointRegistry: (config: WorkspaceConfig) => EndpointRegistry;
+  buildEndpointRegistry: (config: WorkspaceConfig, planned: PlannedServices) => EndpointRegistry;
   generateCompose: (config: WorkspaceConfig, plans: ServicePlans) => ComposeResult;
   writeComposeFile: (yaml: string, workspaceDir?: string) => Promise<string>;
-  generateCaddyfile: (config: WorkspaceConfig) => CaddyfileResult;
+  generateCaddyfile: (config: WorkspaceConfig, planned: PlannedServices) => CaddyfileResult;
   writeProxyDockerfile: (config: WorkspaceConfig, workspaceDir?: string) => Promise<string | null>;
   writeCaddyfile: (content: string, workspaceDir?: string) => Promise<string>;
   generateHostsBlock: (domains: string[]) => string;
@@ -73,10 +74,13 @@ export type OrchestratorDeps = {
   writeState: (state: WorkspaceState, workspaceDir?: string) => Promise<void>;
   removeState: (workspaceDir?: string) => Promise<void>;
   /** Returns the ports the workspace needs that something else is already using. */
-  findPortConflicts: (config: WorkspaceConfig) => Promise<PortClaim[]>;
+  findPortConflicts: (config: WorkspaceConfig, planned: PlannedServices) => Promise<PortClaim[]>;
   /** Clears the logs of the previous run. */
   initLogDir: (workspaceDir: string) => Promise<void>;
 };
+
+/** The services that `lo1 up` is about to start, and where plugins planned theirs. */
+export type LoadedServices = { config: WorkspaceConfig; plannedServices: PlannedServices };
 
 export type StartOptions = {
   configPath?: string;
@@ -87,6 +91,11 @@ export type StartOptions = {
   detached?: boolean;
   signal?: AbortSignal;
   onEvent?: (event: OrchestratorEvent) => void;
+  /**
+   * Called once the new config is loaded and checked, to get what starting it needs, such
+   * as sudo. If it throws, any previous run is left as it was.
+   */
+  beforeChanges?: (loaded: LoadedServices) => Promise<void>;
   /**
    * Called once the new config is loaded, just before any previous run is stopped. A start
    * that fails before this leaves that run as it was.
@@ -113,6 +122,7 @@ export type StartResult = {
   /** What a later restart of a service needs to start it the same way. */
   plugins: Map<string, Plugin>;
   registry: EndpointRegistry;
+  plannedServices: PlannedServices;
   pluginEnvVars: Record<string, string>;
   compose: ComposeContext;
   timings: StartTimings;
@@ -152,4 +162,6 @@ export type WorkspaceState = {
   infraServices?: string[];
   /** Infrastructure init tasks, which are done once they exit 0. */
   infraInitTasks?: string[];
+  /** Where the services that plugins planned run and listen. */
+  plannedServices?: PlannedServices;
 };

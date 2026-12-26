@@ -3,6 +3,7 @@ import { format } from "node:util";
 import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
 import { extraComposeFile, usesComposeFile } from "../compose/generate";
 import type { ServicePlans } from "../compose/plan";
+import { toPlannedServices, type PlannedServices } from "../discovery/ports";
 import type { EndpointRegistry } from "../discovery/registry";
 import { Lo1Error } from "../errors";
 import { getMessage } from "../plugin/import";
@@ -28,6 +29,7 @@ export type LoadedWorkspace = {
   plugins: Map<string, Plugin>;
   /** The services in the `extraCompose` file. */
   extraServices: string[];
+  plannedServices: PlannedServices;
   composeResult: ReturnType<OrchestratorDeps["generateCompose"]>;
 };
 
@@ -47,7 +49,6 @@ export async function loadWorkspace(
 
   emit({ kind: "phase", phase: "Building dependency graph" });
   const dag = deps.buildDag(config);
-  const registry = deps.buildEndpointRegistry(config);
 
   emit({ kind: "phase", phase: "Loading plugins" });
   const context: PluginContext = {
@@ -65,9 +66,11 @@ export async function loadWorkspace(
   const fileServices = await readComposeFileServices(deps, config, workspaceDir);
   for (const name of extraServices) fileServices.set(name, "one in the extraCompose file");
   const plans = await planServices(config, plugins, workspaceDir, fileServices);
+  const plannedServices = toPlannedServices(plans);
+  const registry = deps.buildEndpointRegistry(config, plannedServices);
   const composeResult = deps.generateCompose(config, plans);
   await checkPlannedContainers(deps, composeResult, plans, workspaceDir);
-  return { config, dag, registry, plugins, extraServices, composeResult };
+  return { config, dag, registry, plugins, extraServices, plannedServices, composeResult };
 }
 
 /**

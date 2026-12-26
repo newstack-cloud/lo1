@@ -69,6 +69,35 @@ function makeDeps(overrides: Partial<StatusDeps> = {}): StatusDeps {
   };
 }
 
+describe("getWorkspaceStatus, for services that plugins planned", () => {
+  it("should show the ports they were started with, not lo1.yaml's", async () => {
+    const state = makeWorkspaceState({
+      services: { db: { runner: "compose" }, tool: { runner: "process", pid: 1 } },
+      plannedServices: {
+        db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+        tool: { kind: "process" },
+      },
+    });
+    const config = makeConfig({
+      db: { type: "postgres", port: 9999 },
+      tool: { type: "tool", mode: "container", port: 4000, hostPort: 4001 },
+    });
+    const deps = makeDeps({
+      readState: mock(() => Promise.resolve(state)),
+      loadConfig: mock(() =>
+        Promise.resolve({ ...config, proxy: { enabled: false, port: 80, tld: "local" } }),
+      ),
+    });
+
+    const result = await getWorkspaceStatus("/workspace", deps);
+
+    expect(result?.services).toMatchObject([
+      { name: "db", mode: "container", port: 5432, hostPort: 15432, url: "http://localhost:15432" },
+      { name: "tool", mode: "dev", port: 4000, hostPort: 4000, url: "http://localhost:4000" },
+    ]);
+  });
+});
+
 describe("getWorkspaceStatus", () => {
   it("returns null when readState returns null", async () => {
     const deps = makeDeps({

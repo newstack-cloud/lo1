@@ -43,6 +43,7 @@ export async function restartService(
       handle: current,
       config: ctx.config,
       workspaceDir: ctx.workspaceDir,
+      registry: ctx.registry,
       pluginEnvVars: ctx.pluginEnvVars,
       executeHook: ctx.deps.executeHook,
       emit: ctx.emit,
