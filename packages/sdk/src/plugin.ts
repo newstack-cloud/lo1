@@ -148,7 +148,8 @@ export type ContainerRun = {
   kind: "containers";
   /**
    * Keyed by a name you choose. In Compose, `main` gets the service's name and any
-   * other is `<service>-<key>`.
+   * other is `<service>-<key>`. A key can have letters, digits, `-` and `_`. The
+   * service's own `env` goes to `main`, and replaces what its `environment` sets.
    */
   containers: { main: ContainerDef } & Record<string, ContainerDef>;
   /**
@@ -221,12 +222,15 @@ export type ContainerBuild = {
 
 export type Mount =
   | {
-      /** The name of a volume of this service's own. It lasts until `lo1 down --clean`. */
+      /**
+       * The name of a volume of this service's own, with letters, digits, `-` and `_`.
+       * It lasts until `lo1 down --clean`.
+       */
       volume: string;
       target: string;
     }
   | {
-      /** An absolute path on the host. */
+      /** An absolute path on the host, which has to exist by the time the container starts. */
       path: string;
       target: string;
       readOnly?: boolean;
