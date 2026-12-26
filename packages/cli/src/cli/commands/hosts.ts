@@ -1,6 +1,8 @@
 import { Command } from "commander";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { collectDomains } from "../../proxy/domains";
+import { loadPlannedServices } from "../../orchestrator/load";
+import { writeEventToStderr } from "../../output/format";
 import { generateHostsBlock, applyHosts, removeHosts } from "../../hosts/index";
 
 export const hostsCommand = new Command("hosts")
@@ -16,7 +18,12 @@ export const hostsCommand = new Command("hosts")
     }
 
     const config = await loadWorkspaceConfig(options.config);
-    const domains = collectDomains(config);
+    // With the proxy off there are no domains, whatever plugins plan.
+    const planned =
+      config.proxy?.enabled === false
+        ? {}
+        : await loadPlannedServices(config, process.cwd(), writeEventToStderr);
+    const domains = collectDomains(config, planned);
 
     if (domains.length === 0) {
       console.log("No domains to configure.");
