@@ -1,7 +1,9 @@
 import type { Plugin, ServiceConfig, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { proxyServiceId } from "../compose/generate";
-import { containerName, withHostPort, type ServicePlans } from "../compose/plan";
+import { containerName, type ServicePlans } from "../compose/plan";
 import { createLog } from "../debug";
+import { toPlannedServices } from "../discovery/ports";
+import { collectPortClaims, servicePortClaims, type PortClaim } from "../doctor/ports";
 import { getMessage } from "./import";
 import { PluginError } from "./loader";
 import { checkPlan } from "./plan-schema";
@@ -52,7 +54,10 @@ export async function planServices(
     );
   }
 
-  problems.push(...findNameProblems(config, plans, fileServices), ...findPortProblems(plans));
+  problems.push(
+    ...findNameProblems(config, plans, fileServices),
+    ...findPortProblems(config, plugins, plans),
+  );
   if (problems.length > 0) {
     const list = problems.map((problem) => `  - ${problem}`).join("\n");
     throw new PluginError(`Couldn't work out what to run:\n${list}`);
@@ -91,23 +96,35 @@ function findUnsupported({ run, dependentEnv }: ServicePlan): string[] {
   ];
 }
 
-/** Docker would fail to start the second service, after the previous run had stopped. */
-function findPortProblems(plans: ServicePlans): string[] {
+/**
+ * Host ports that a plugin's service shares with the proxy or another service. Otherwise only
+ * the second one to start would fail, after the previous run had stopped.
+ */
+function findPortProblems(
+  config: WorkspaceConfig,
+  plugins: Map<string, Plugin>,
+  plans: ServicePlans,
+): string[] {
+  const services = Object.entries(config.services);
+  const builtin = services.filter(([, { type }]) => !plugins.has(type));
+  const planned = services.filter(([name]) => plans.has(name));
+  const builtinClaims = collectPortClaims({ ...config, services: Object.fromEntries(builtin) });
+  const plannedServices = toPlannedServices(plans);
+  const plannedClaims = planned.flatMap(([name, service]) =>
+    servicePortClaims(name, service, plannedServices),
+  );
+
   const problems: string[] = [];
-  const owners = new Map<number, string>();
-  for (const [service, { run }] of plans) {
-    if (run.kind !== "containers") continue;
-    for (const [key, planned] of Object.entries(run.ports ?? {})) {
-      const { hostPort } = withHostPort(planned);
-      const owner = owners.get(hostPort);
-      if (owner) {
-        problems.push(
-          `${service}: its port "${key}" would be published on ${hostPort} on this machine, ` +
-            `as is ${owner}. Give one of them another hostPort`,
-        );
-      }
-      owners.set(hostPort, `port "${key}" of service "${service}"`);
+  const owners = new Map<number, PortClaim>(builtinClaims.map((claim) => [claim.port, claim]));
+  for (const claim of plannedClaims) {
+    const other = owners.get(claim.port);
+    if (other) {
+      problems.push(
+        `Port ${claim.port} is needed by both ${other.owner} and ${claim.owner}. ` +
+          `Change ${other.setting} or ${claim.setting}`,
+      );
     }
+    owners.set(claim.port, claim);
   }
   return problems;
 }

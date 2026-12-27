@@ -47,7 +47,7 @@ export function collectPortClaims(
   return claims;
 }
 
-function servicePortClaims(
+export function servicePortClaims(
   name: string,
   service: ServiceConfig,
   planned: PlannedServices,
