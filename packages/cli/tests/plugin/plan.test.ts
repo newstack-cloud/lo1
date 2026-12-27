@@ -78,9 +78,25 @@ describe("planServices", () => {
       planServices(makeConfig(services), new Map([["box", plugin]]), "/shop");
 
     await expect(plan({ db: {}, orders: {} })).rejects.toThrow(
-      'orders: its port "main" would be published on 5432 on this machine, as is port "main" of service "db"',
+      'Port 5432 is needed by both service "db" and service "orders". Change services.db.hostPort or services.orders.hostPort',
     );
     expect((await plan({ db: {}, orders: { hostPort: 5433 } })).size).toBe(2);
+  });
+
+  it.each([
+    ["the proxy's port", 80, 'needed by both the proxy and service "db". Change proxy.port or'],
+    ["a built-in service's port", 3000, 'needed by both service "api" and service "db"'],
+  ])("should refuse a plugin's service on %s", async (_case, hostPort, message) => {
+    const config = makeConfig({ db: {}, api: { type: "service", port: 3000 } });
+    const plan = planContainers({ main: { image: "db:1" } }, { main: { port: 5432, hostPort } });
+
+    await expect(planAll(plan, config)).rejects.toThrow(`Port ${hostPort} is ${message}`);
+  });
+
+  it("should not report two built-in services that share a port", async () => {
+    const service = { type: "service", port: 3000 };
+
+    await expect(planAll(planMain({}), makeConfig({ a: service, b: service }))).resolves.toBeDefined();
   });
 
   it("should refuse references in any service's env, which it can't fill in yet", async () => {
