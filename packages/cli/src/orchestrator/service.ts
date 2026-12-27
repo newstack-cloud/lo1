@@ -35,6 +35,8 @@ export type ServiceHandle = {
   pid?: number;
   containerId?: string;
   running: boolean;
+  /** The variables that a plugin's plan set for the process, which its preStop hook gets too. */
+  plannedEnv?: Record<string, string>;
   stop(timeoutMs?: number): Promise<void>;
   /** Stops following the service's output without stopping the service itself. */
   releaseLogs?(): void;
@@ -294,6 +296,7 @@ function startWithProcess(
       serviceName,
       type: "process",
       pid: handle.pid,
+      ...(options.plugin?.run.kind === "process" && { plannedEnv: options.plugin.run.env ?? {} }),
       get running() {
         return handle.running;
       },

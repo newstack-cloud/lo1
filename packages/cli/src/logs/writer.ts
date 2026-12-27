@@ -13,6 +13,14 @@ export async function initLogDir(workspaceDir = "."): Promise<void> {
   await mkdir(dir, { recursive: true });
 }
 
+/** Lines still being written, for `flushLogs`. */
+const pending = new Set<Promise<void>>();
+
+/** Waits for every line given to `appendLog` so far, which exiting would otherwise cut off. */
+export async function flushLogs(): Promise<void> {
+  await Promise.allSettled(pending);
+}
+
 export async function appendLog(
   workspaceDir: string,
   category: string,
@@ -20,5 +28,11 @@ export async function appendLog(
 ): Promise<void> {
   const ts = new Date().toISOString();
   const file = join(logDir(workspaceDir), `${category}.log`);
-  await appendFile(file, `[${ts}] ${text}\n`, "utf-8");
+  const writing = appendFile(file, `[${ts}] ${text}\n`, "utf-8");
+  pending.add(writing);
+  try {
+    await writing;
+  } finally {
+    pending.delete(writing);
+  }
 }

@@ -12,6 +12,7 @@ import { collectDomains, serviceUrl } from "../../proxy/domains";
 import { appendLog, logDir } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import type { LoadedServices, OrchestratorEvent, StartResult } from "../../orchestrator/types";
+import { reportStrayFailures } from "../stray-failures";
 
 function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
@@ -290,6 +291,8 @@ export const upCommand = new Command("up")
       // With --json, stdout carries only the final JSON line; progress goes to stderr.
       if (msg) (json ? process.stderr : process.stdout).write(msg.trimEnd() + "\n");
     };
+
+    reportStrayFailures(onEvent);
 
     let result: Awaited<ReturnType<typeof startWorkspace>> | undefined;
     let startupError: unknown;

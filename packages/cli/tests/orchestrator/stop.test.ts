@@ -1,6 +1,6 @@
 import { describe, it, expect, mock } from "bun:test";
 import { resolve, join } from "node:path";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { startProcess } from "../../src/runner/process";
 import {
@@ -45,6 +45,7 @@ function makeDeps(overrides: Partial<StopDeps> = {}): StopDeps {
     removeState: mock(() => Promise.resolve()),
     removeNetwork: mock(() => Promise.resolve()),
     exec: mock(() => Promise.resolve({ stdout: "", stderr: "" })),
+    planTimeoutMs: 5000,
     ...overrides,
   };
 }
@@ -175,6 +176,97 @@ describe("stopWorkspace", () => {
     const opts = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0][2];
     expect(opts.cwd).toBe(resolve("/workspace", "web"));
     expect(opts.env.LO1_SERVICE_NAME).toBe("web");
+  });
+
+  describe("a preStop hook of a process that a plugin planned", () => {
+    /** Stops `search` as `lo1 down` does, with only `lo1.yaml` and the state file to go by. */
+    async function stopSearch(
+      plugin: string,
+      { handles, planTimeoutMs = 5000 }: { handles?: ServiceHandle[]; planTimeoutMs?: number } = {},
+    ) {
+      const dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-stop-")));
+      try {
+        await writeFile(join(dir, "box.mjs"), plugin);
+        const hooks = { preStop: "./save.sh" };
+        const service = { path: ".", mode: "dev" as const, dependsOn: [], initTask: false };
+        const events: OrchestratorEvent[] = [];
+        const deps = makeDeps({
+          planTimeoutMs,
+          loadConfig: async () => ({
+            version: "1",
+            name: "shop",
+            plugins: { box: "./box.mjs" },
+            services: { search: { ...service, type: "box", hooks, env: { MODE: "own" } } },
+          }),
+          readState: async () => ({
+            ...sampleState,
+            workspaceDir: dir,
+            services: { search: { runner: "process" } },
+            plannedServices: { search: { kind: "process" } },
+          }),
+        });
+
+        await stopWorkspace(
+          { workspaceDir: dir, handles, onEvent: (event) => events.push(event) },
+          deps,
+        );
+
+        const [, , { env }] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
+        expect(deps.composeDown).toHaveBeenCalled();
+        return { env, events };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    it("should get the variables from the plan, though the service's own win", async () => {
+      const { env } = await stopSearch(`export default () => ({
+        api: 1,
+        plan: () => ({ run: { kind: "process", command: "x", env: { KEY: "k", MODE: "plan" } } }),
+      });`);
+
+      expect(env).toMatchObject({ KEY: "k", MODE: "own" });
+    });
+
+    it("should get what the process was started with when lo1 up stops it", async () => {
+      const handle: ServiceHandle = {
+        serviceName: "search",
+        type: "process",
+        running: true,
+        plannedEnv: { KEY: "started with" },
+        stop: async () => {},
+      };
+
+      const { env, events } = await stopSearch(`throw new Error("not needed");`, {
+        handles: [handle],
+      });
+
+      expect(env.KEY).toBe("started with");
+      expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
+    });
+
+    it("should still run, and say what's missing, when the plugin fails", async () => {
+      const { env, events } = await stopSearch(`throw new Error("no such file");`);
+
+      expect(env.KEY).toBeUndefined();
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/preStop hook of "search" runs without.*no such file/s),
+      });
+    });
+
+    it("should still run when the plugin never finishes planning", async () => {
+      const { env, events } = await stopSearch(
+        `export default () => ({ api: 1, plan: () => new Promise(() => {}) });`,
+        { planTimeoutMs: 20 },
+      );
+
+      expect(env.MODE).toBe("own");
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/runs without.*took longer than/),
+      });
+    });
   });
 
   it("should give a preStop hook the addresses that plugins planned", async () => {

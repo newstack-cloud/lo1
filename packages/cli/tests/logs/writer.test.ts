@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { initLogDir, appendLog, logDir } from "../../src/logs/writer";
+import { initLogDir, appendLog, flushLogs, logDir } from "../../src/logs/writer";
 
 let workspaceDir: string;
 
@@ -63,5 +63,23 @@ describe("appendLog", () => {
 describe("logDir", () => {
   it("should return .lo1/logs path under workspace dir", () => {
     expect(logDir("/my/workspace")).toBe(join("/my/workspace", ".lo1", "logs"));
+  });
+});
+
+describe("flushLogs", () => {
+  it("should wait for lines that nothing else waited for", async () => {
+    await initLogDir(workspaceDir);
+    const line = "x".repeat(5_000_000);
+    void appendLog(workspaceDir, "api", line);
+
+    await flushLogs();
+
+    expect(await readFile(join(logDir(workspaceDir), "api.log"), "utf-8")).toContain(line);
+  });
+
+  it("should not fail when a line couldn't be written", async () => {
+    void appendLog(workspaceDir, "api", "there's no log folder").catch(() => {});
+
+    await expect(flushLogs()).resolves.toBeUndefined();
   });
 });

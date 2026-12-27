@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { format } from "node:util";
-import type { Plugin, PluginContext, WorkspaceConfig } from "@lo1/sdk";
+import type { Plugin, PluginContext, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { extraComposeFile, usesComposeFile } from "../compose/generate";
 import type { ServicePlans } from "../compose/plan";
 import { toPlannedServices, type PlannedServices } from "../discovery/ports";
@@ -111,6 +111,30 @@ export async function loadPlannedServices(
   const loaded = await loadNeededPlugins(names, config, workspaceDir, emit);
   validatePluginTypes(config, loaded.plugins, names);
   return toPlannedServices(await planServices(loaded.config, loaded.plugins, workspaceDir));
+}
+
+/** The variables that a service's plugin sets for its process, from asking it to plan again. */
+export async function loadPlannedEnv(
+  name: string,
+  config: WorkspaceConfig,
+  workspaceDir: string,
+  emit: (event: OrchestratorEvent) => void,
+): Promise<Record<string, string> | undefined> {
+  const loaded = await loadNeededPlugins([name], config, workspaceDir, emit);
+  const plan = await planService(name, loaded.config, loaded.plugins, workspaceDir);
+  return plan?.run.kind === "process" ? plan.run.env : undefined;
+}
+
+/** Asks one service's plugin what to run. Gives nothing for a built-in service. */
+export async function planService(
+  name: string,
+  config: WorkspaceConfig,
+  plugins: Map<string, Plugin>,
+  workspaceDir: string,
+): Promise<ServicePlan | undefined> {
+  validatePluginTypes(config, plugins, [name]);
+  const only = { ...config, services: { [name]: config.services[name] } };
+  return (await planServices(only, plugins, workspaceDir)).get(name);
 }
 
 /**
