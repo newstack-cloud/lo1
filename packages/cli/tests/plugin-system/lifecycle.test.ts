@@ -14,7 +14,7 @@ const processPlan = (): ServicePlan => ({
   run: { kind: "process", command: "serve", env: { MODE: "dev" } },
 });
 
-/** The journal without `plan` entries, since a restart may or may not plan again. */
+/** The journal without `plan` entries, for tests that are about the rest. */
 const withoutPlans = () => workspace.journal.filter((entry) => !entry.startsWith("plan "));
 
 describe("a plugin service's lifecycle", () => {
@@ -655,10 +655,10 @@ describe("a plugin service's lifecycle", () => {
   });
 
   // Stopping a container isn't in the journal, so `preStop` marks when the old one goes.
-  describe.skip.each([
+  describe.each([
     ["container", fixturePlan, ["recreate db", "healthy db"]],
     ["process", processPlan, ["stop db", "start db"]],
-  ] as const)("on a restart of a %s (skipped until lo1 restarts plugin services)", (_kind, plan, replace) => {
+  ] as const)("on a restart of a %s", (_kind, plan, replace) => {
     const hooks = { preStart: "npm install", preStop: "./drain.sh" };
 
     it("should run beforeStart while the old instance is up, then replace and prepare it", async () => {
@@ -701,7 +701,108 @@ describe("a plugin service's lifecycle", () => {
     });
   });
 
-  describe.skip("while watching (skipped until lo1 restarts plugin services)", () => {
+  it("should leave the old containers running when Compose can't read the new ones", async () => {
+    let isRestarting = false;
+    workspace = await createWorkspace({
+      services: { db },
+      checkComposeYaml: async () => {
+        if (isRestarting) throw new Error("invalid healthcheck");
+      },
+    });
+    const started = await workspace.up();
+    workspace.journal.length = 0;
+    isRestarting = true;
+
+    await expect(workspace.restart("db", started)).rejects.toThrow("invalid healthcheck");
+
+    expect(withoutPlans()).toEqual([]);
+  });
+
+  it("should give preStop the variables that the old process was started with", async () => {
+    let key = "old";
+    const plan = (): ServicePlan => ({
+      run: { kind: "process", command: "serve", env: { KEY: key } },
+    });
+    const hooks = { preStop: "./save.sh" };
+    workspace = await createWorkspace({ plugin: { plan }, services: { db: { ...db, hooks } } });
+    const started = await workspace.up();
+    key = "new";
+
+    await workspace.restart("db", started);
+
+    expect(workspace.hookEnv["db:preStop"].KEY).toBe("old");
+    expect(workspace.processes.db.env.KEY).toBe("new");
+  });
+
+  describe("when its plugin plans something else on a restart", () => {
+    const containers = { main: { image: "db:1" } };
+    const ports = { main: { port: 5432 } };
+
+    /** Starts `db` and `cache` with one plan, then restarts `db` once its plugin gives another. */
+    async function restartWith(before: ServicePlan["run"], after: ServicePlan["run"]) {
+      let run = before;
+      workspace = await createWorkspace({
+        plugin: {
+          plan: ({ name }) => ({
+            run: name === "db" ? run : { kind: "containers", containers: { main: { image: "cache:1" } } },
+          }),
+        },
+        services: { db, cache: { type: "box", path: "." } },
+      });
+      const started = await workspace.up();
+      const composeBefore = await workspace.composeFile();
+      workspace.journal.length = 0;
+      run = after;
+      return { composeBefore, restarting: workspace.restart("db", started) };
+    }
+
+    it("should replace only that service's containers in the Compose file", async () => {
+      const newer = { main: { image: "db:2", mounts: [{ volume: "data", target: "/data" }] } };
+
+      const { composeBefore, restarting } = await restartWith(
+        { kind: "containers", containers, ports },
+        { kind: "containers", containers: newer, ports },
+      );
+      await restarting;
+
+      const { services, volumes } = await workspace.composeFile();
+      expect(services.db).toMatchObject({ image: "db:2", ports: ["5432:5432"] });
+      expect(volumes).toEqual({ "db.data": {} });
+      expect(services.cache).toEqual(composeBefore.services.cache);
+      expect(workspace.journal).toContain("recreate db");
+      expect(workspace.journal).not.toContain("recreate cache");
+    });
+
+    it.each([
+      ["a port", { kind: "containers", containers, ports: { main: { port: 5432, hostPort: 5433 } } }, "ports"],
+      ["the set of containers", { kind: "containers", containers: { ...containers, ui: { image: "ui:1" } }, ports }, "set of containers"],
+      ["containers for a process", { kind: "process", command: "serve" }, "to a process"],
+    ] as const)("should refuse to change %s, and leave the service as it is", async (_case, after, reason) => {
+      const { composeBefore, restarting } = await restartWith({ kind: "containers", containers, ports }, after);
+
+      await expect(restarting).rejects.toThrow(mentions('"db"', reason, "needs lo1 up to run again"));
+
+      expect(workspace.journal).toEqual([]);
+      expect(await workspace.composeFile()).toEqual(composeBefore);
+    });
+  });
+
+  it.each([
+    ["lo1 up didn't start it with a plugin", { type: "service", path: ".", command: "serve" }, db],
+    ["a plugin no longer runs it", db, { type: "service", path: ".", command: "serve" }],
+  ])("should refuse a restart when %s", async (reason, before, after) => {
+    workspace = await createWorkspace({ services: { db: before } });
+    const started = await workspace.up();
+    workspace.journal.length = 0;
+    const service = { mode: "dev" as const, dependsOn: [], initTask: false, ...after };
+    const config = { ...started.config, services: { db: service } };
+
+    await expect(workspace.restart("db", { ...started, config })).rejects.toThrow(mentions("db", reason, "lo1 up"));
+
+    expect(workspace.journal.filter((entry) => !entry.startsWith("plan"))).toEqual([]);
+  });
+
+  describe("while watching", () => {
     /** Gives up after a second, so a failing test doesn't leave it polling. */
     async function until(condition: () => boolean) {
       for (let i = 0; i < 200 && !condition(); i++) await Bun.sleep(5);
@@ -751,8 +852,7 @@ describe("a plugin service's lifecycle", () => {
       };
 
       const watcher = workspace.watch(started);
-      // lo1 may stop watching after an unknown action, and then `handled` never resolves.
-      await Promise.race([handled, until(hasReported)]);
+      await handled;
       await watcher.stop();
 
       expect(hasReported()).toBe(true);
@@ -785,8 +885,7 @@ describe("a plugin service's lifecycle", () => {
       expect(runs).toEqual(expectedRuns);
     });
 
-    // lo1 may stop the new process when `prepare` fails, or keep it until it shuts down.
-    it("should not leave a process running after lo1 exits when prepare fails on a restart", async () => {
+    it("should keep the new process when prepare fails on a restart, until lo1 exits", async () => {
       const { watch } = watchFor(["restart"]);
       let prepares = 0;
       workspace = await createWorkspace({
@@ -807,6 +906,7 @@ describe("a plugin service's lifecycle", () => {
       await watcher.stop();
       const starts = workspace.journal.filter((entry) => entry === "start db");
       expect(starts).toHaveLength(2);
+      expect(workspace.runningProcesses).toEqual(["db"]);
 
       // On exit, lo1 stops the processes it has handles for.
       for (const handle of started.handles) await handle.stop();

@@ -2,15 +2,19 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve, isAbsolute } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
-import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import { serviceAddress, toPlannedServices, type PlannedServices } from "../discovery/ports";
 import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
+import { replaceFile } from "../files";
 import { toComposeServices, type PlannedComposeService, type ServicePlans } from "./plan";
 
 const debug = createLog("compose");
+
+/** The Compose file that lo1 writes, in `.lo1/`. */
+const COMPOSE_FILE = "compose.generated.yaml";
 
 export function projectId(workspaceName: string): string {
   return `lo1-${workspaceName}`;
@@ -76,7 +80,11 @@ export function generateCompose(
   const pluginEnvVars: Record<string, string> = {};
   const infraServices: string[] = [];
 
-  const envFor = containerEnvBuilder(config, pluginEnvVars, toPlannedServices(plans));
+  const envFor = containerEnvBuilder(
+    config,
+    pluginEnvVars,
+    toPlannedServices(plans, config.services),
+  );
   const appServices = [
     ...addContainerServices(doc, config, plans, envFor),
     ...addPlannedServices(doc, config, plans, envFor),
@@ -92,11 +100,39 @@ export function generateCompose(
   }
 
   const fileArgs = buildFileArgs(config);
-  // Unquoted, Compose reads some strings as numbers, such as 1_000.
-  const yaml = toYaml(doc, { noRefs: true, lineWidth: -1, forceQuotes: true });
+  const yaml = serializeCompose(doc);
 
   debug("generateCompose: infra=%d app=%d services", infraServices.length, appServices.length);
   return { yaml, fileArgs, projectName, pluginEnvVars, infraServices, appServices };
+}
+
+function serializeCompose(doc: ComposeDocument): string {
+  // Unquoted, Compose reads some strings as numbers, such as 1_000.
+  return toYaml(doc, { noRefs: true, lineWidth: -1, forceQuotes: true });
+}
+
+type ReplaceContainersOptions = {
+  config: WorkspaceConfig;
+  workspaceDir: string;
+  pluginEnvVars: Record<string, string>;
+  /** Where every service in the workspace listens, for the containers' environment. */
+  plannedServices: PlannedServices;
+};
+
+/**
+ * The running workspace's Compose file with one planned service's containers replaced, for a
+ * restart. Other services stay as they are, so that nothing else picks up a change.
+ */
+export async function replacePlannedContainers(
+  name: string,
+  plan: ServicePlan,
+  { config, workspaceDir, pluginEnvVars, plannedServices }: ReplaceContainersOptions,
+): Promise<string> {
+  const yaml = await readFile(join(workspaceDir, ".lo1", COMPOSE_FILE), "utf-8");
+  const doc = parseYaml(yaml) as ComposeDocument;
+  const envFor = containerEnvBuilder(config, pluginEnvVars, plannedServices);
+  addPlannedServices(doc, config, new Map([[name, plan]]), envFor);
+  return serializeCompose(doc);
 }
 
 /** A per-service compose file only applies when the service runs in container mode. */
@@ -286,7 +322,7 @@ export function extraComposeInitTasks(config: WorkspaceConfig): string[] {
 }
 
 function buildFileArgs(config: WorkspaceConfig): string[] {
-  const fileArgs: string[] = [join(".lo1", "compose.generated.yaml")];
+  const fileArgs: string[] = [join(".lo1", COMPOSE_FILE)];
 
   // Per-service compose files are preprocessed into .lo1/ with resolved paths
   for (const [name, service] of Object.entries(config.services)) {
@@ -496,10 +532,8 @@ export async function discoverExtraComposeServices(
 }
 
 export async function writeComposeFile(yaml: string, workspaceDir = "."): Promise<string> {
-  const dir = join(workspaceDir, ".lo1");
-  await mkdir(dir, { recursive: true });
-  const filePath = join(dir, "compose.generated.yaml");
-  await writeFile(filePath, yaml, "utf-8");
+  const filePath = join(workspaceDir, ".lo1", COMPOSE_FILE);
+  await replaceFile(filePath, yaml);
   debug("writeComposeFile: %s", filePath);
   return filePath;
 }

@@ -75,14 +75,14 @@ describe("collectPortClaims, for a service that a plugin planned", () => {
   it("should claim every port the plan publishes, and not lo1.yaml's", () => {
     const ports = { main: { container: "db", port: 5432, hostPort: 15432 }, admin: { container: "db-ui", port: 80, hostPort: 8081 } };
 
-    expect(collectPortClaims(config, { db: { kind: "containers", ports } })).toEqual([
+    expect(collectPortClaims(config, { db: { kind: "containers", containers: ["db", "db-ui"], ports } })).toEqual([
       { port: 15432, owner: 'service "db"', setting: "services.db.hostPort" },
       { port: 8081, owner: 'service "db" ("admin" port)', setting: "services.db.plugin" },
     ]);
   });
 
   it("should claim lo1.yaml's port for a process", () => {
-    expect(collectPortClaims(config, { db: { kind: "process" } })).toEqual([
+    expect(collectPortClaims(config, { db: { kind: "process", port: 9999 } })).toEqual([
       { port: 9999, owner: 'service "db"', setting: "services.db.port" },
     ]);
   });

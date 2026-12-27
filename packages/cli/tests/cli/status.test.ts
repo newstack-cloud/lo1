@@ -74,13 +74,13 @@ describe("getWorkspaceStatus, for services that plugins planned", () => {
     const state = makeWorkspaceState({
       services: { db: { runner: "compose" }, tool: { runner: "process", pid: 1 } },
       plannedServices: {
-        db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
-        tool: { kind: "process" },
+        db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+        tool: { kind: "process", port: 4000 },
       },
     });
     const config = makeConfig({
       db: { type: "postgres", port: 9999 },
-      tool: { type: "tool", mode: "container", port: 4000, hostPort: 4001 },
+      tool: { type: "tool", mode: "container", port: 4002, hostPort: 4001 },
     });
     const deps = makeDeps({
       readState: mock(() => Promise.resolve(state)),

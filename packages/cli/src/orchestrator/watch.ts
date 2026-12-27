@@ -2,21 +2,28 @@ import type { WatchSignal } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { toPluginService } from "../plugin/service";
 import { createLogger } from "./load";
-import { restartService, type RestartContext } from "./restart";
+import { prepareService, restartService, type RestartContext } from "./restart";
 import type { ServiceHandle } from "./service";
 
 const debug = createLog("orchestrator:watch");
 
 export type WatchHandle = {
-  /** Stops watching and resolves once any restart already under way has finished. */
+  /** Stops watching and resolves once any work already under way has finished. */
   stop: () => Promise<void>;
 };
 
 export type WatchOptions = {
-  /** Runs each restart exclusively, e.g. under the workspace state lock. */
+  /** Runs each restart or preparation exclusively, e.g. under the workspace state lock. */
   runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /**
+   * Reads the config again before acting on a signal, inside `runExclusive`, as `lo1 restart`
+   * does. Without it, a restart would undo what an earlier `lo1 restart` applied.
+   */
+  reload?: (name: string) => Promise<Pick<RestartContext, "config" | "registry">>;
   /** Called with each replacement handle, inside `runExclusive`, to record it. */
   onReplaced?: (handle: ServiceHandle) => Promise<void>;
+  /** Called once a restart has finished or failed, inside `runExclusive`. */
+  onFinished?: (name: string) => Promise<void>;
   /**
    * The service's handle as the state file records it, read inside
    * `runExclusive`. Lets a restart pick up a process `lo1 restart` started
@@ -41,10 +48,10 @@ function isDifferentInstance(held: ServiceHandle | undefined, recorded: ServiceH
 }
 
 /**
- * Follows each plugin's watch() for the services it owns and restarts a service
- * on every signal; a `prepare` signal restarts it too, for now. Restarted handles
- * replace the old ones in `handles`, so teardown stops the new ones. Restarts of
- * one service never overlap; a failed one is reported and watching continues.
+ * Follows each plugin's watch() for the services it owns, and restarts or prepares a
+ * service on every signal. Restarted handles replace the old ones in `handles`, so teardown
+ * stops the new ones. Work on one service never overlaps; when it fails, that's reported and
+ * watching continues.
  */
 export function watchPluginServices(
   handles: ServiceHandle[],
@@ -54,6 +61,10 @@ export function watchPluginServices(
   const runExclusive = options.runExclusive ?? ((fn) => fn());
   const watchers: Watcher[] = [];
   const inFlight = new Set<Promise<void>>();
+  const actions = {
+    restart: { label: "Restarting", run: restartAndReplace },
+    prepare: { label: "Preparing", run: prepareAgain },
+  };
   let stopped = false;
 
   // An iterator that fails to close mustn't keep lo1 from shutting down.
@@ -90,7 +101,7 @@ export function watchPluginServices(
   async function follow(name: string, watcher: Watcher, iterator: AsyncIterator<WatchSignal>) {
     debug("watching %s", name);
     try {
-      await restartOnSignals(name, iterator);
+      await actOnSignals(name, iterator);
     } catch (err) {
       if (stopped) {
         // Expected: an iterator may reject with an AbortError when it's told to stop.
@@ -102,18 +113,26 @@ export function watchPluginServices(
     }
   }
 
-  async function restartOnSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
+  async function actOnSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
     while (!stopped) {
       const next = await iterator.next();
       if (next.done || stopped) return;
 
-      ctx.emit({ kind: "phase", phase: `Restarting ${name}: ${next.value.reason}` });
-      const restart = runExclusive(() => restartAndReplace(name)).catch((err: unknown) =>
-        reportRestartFailure(name, err),
+      const { action, reason } = next.value;
+      if (!Object.hasOwn(actions, action)) {
+        const message = `The plugin watching "${name}" asked for "${action}", which lo1 can't do`;
+        ctx.emit({ kind: "error", message });
+        continue;
+      }
+
+      const { label, run } = actions[action];
+      ctx.emit({ kind: "phase", phase: `${label} ${name}: ${reason}` });
+      const work = runExclusive(() => run(name)).catch((err: unknown) =>
+        reportFailure(`${label} "${name}"`, err),
       );
-      inFlight.add(restart);
-      await restart;
-      inFlight.delete(restart);
+      inFlight.add(work);
+      await work;
+      inFlight.delete(work);
     }
   }
 
@@ -125,22 +144,37 @@ export function watchPluginServices(
     return recorded;
   }
 
+  async function reload(name: string): Promise<RestartContext> {
+    return { ...ctx, ...(await options.reload?.(name)) };
+  }
+
   async function restartAndReplace(name: string) {
-    const index = handles.findIndex((h) => h.serviceName === name);
-    try {
-      const current = await currentHandle(name, handles[index]);
-      const handle = await restartService(name, current, ctx);
+    const held = handles.find((h) => h.serviceName === name);
+    const current = await currentHandle(name, held);
+    // Replaced as soon as it's running, so that teardown stops it even if a later step fails.
+    const onStarted = async (handle: ServiceHandle) => {
+      const index = handles.findIndex((h) => h.serviceName === name);
       if (index === -1) handles.push(handle);
       else handles[index] = handle;
       await options.onReplaced?.(handle);
-    } catch (err) {
-      reportRestartFailure(name, err);
+    };
+    const latest = await reload(name);
+    try {
+      await restartService(name, current, { ...latest, onStarted });
+    } finally {
+      await options.onFinished?.(name);
     }
   }
 
-  function reportRestartFailure(name: string, err: unknown) {
+  async function prepareAgain(name: string) {
+    await prepareService(name, await reload(name));
+  }
+
+  function reportFailure(what: string, err: unknown) {
+    // Expected on Ctrl+C, which ends whatever lo1 is doing.
+    if (ctx.signal?.aborted) return debug("%s was interrupted: %s", what, err);
     const message = err instanceof Error ? err.message : String(err);
-    ctx.emit({ kind: "error", message: `Restarting "${name}" failed: ${message}` });
+    ctx.emit({ kind: "error", message: `${what} failed: ${message}` });
   }
 
   return {

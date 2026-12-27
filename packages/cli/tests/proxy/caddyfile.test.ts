@@ -247,7 +247,7 @@ describe("generateCaddyfile, for a service that a plugin planned", () => {
     };
 
     const { content, domains } = generateCaddyfile(config, {
-      db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+      db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
     });
 
     expect(content).toContain("reverse_proxy db:5432");

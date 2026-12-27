@@ -281,7 +281,7 @@ describe("the ports a plugin plans", () => {
 
     const { plannedServices } = await workspace.up({ withoutRunning: true });
 
-    const planned = { db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } } };
+    const planned = { db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } } };
     expect(plannedServices).toEqual(planned as PlannedServices);
     expect(JSON.parse(await workspace.read(".lo1/state.json")).plannedServices).toEqual(planned);
   });

@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createLog } from "../debug";
+import { replaceFile } from "../files";
 
 const debug = createLog("plugin:import");
 
@@ -26,6 +27,25 @@ export function importFile(path: string, workspaceDir: string): Promise<Imported
   // Windows paths have to be URLs to be imported.
   return import(pathToFileURL(resolve(workspaceDir, path)).href);
 }
+
+/**
+ * Imports a file as it is now. Node keeps the first version of a module that it imports, but
+ * treats an address with another query as another module. A CommonJS file, and whatever the file
+ * imports itself, still stay as they were first imported. So does everything in Bun.
+ */
+export async function importLatestFile(
+  path: string,
+  workspaceDir: string,
+): Promise<ImportedModule> {
+  const file = resolve(workspaceDir, path);
+  const content = await readFile(file).catch(() => undefined);
+  // The import gives a better error for a file that can't be read.
+  if (content === undefined) return importFile(path, workspaceDir);
+  const version = createHash("sha256").update(content).digest("hex");
+  return import(`${pathToFileURL(file).href}?${VERSION_QUERY}=${version}`);
+}
+
+const VERSION_QUERY = "lo1-version";
 
 /**
  * Imports a package from the workspace's `node_modules`, or failing that from the
@@ -66,15 +86,10 @@ export default (specifier) => import(specifier);
 async function createWorkspaceImport(
   workspaceDir: string,
 ): Promise<(specifier: string) => Promise<ImportedModule>> {
-  const dir = join(resolve(workspaceDir), ".lo1");
-  const file = join(dir, "import.mjs");
+  const file = join(resolve(workspaceDir), ".lo1", "import.mjs");
   const current = await readFile(file, "utf-8").catch(() => undefined);
   if (current !== IMPORTER) {
-    await mkdir(dir, { recursive: true });
-    // Replaced in one step, so that another lo1 command can't import it half-written.
-    const temporary = join(dir, `import.${randomUUID()}.tmp`);
-    await writeFile(temporary, IMPORTER);
-    await rename(temporary, file);
+    await replaceFile(file, IMPORTER);
   }
   const importer = await importFile(file, workspaceDir);
   return importer.default as (specifier: string) => Promise<ImportedModule>;
@@ -99,7 +114,8 @@ export function describeImportError(err: unknown): string {
 /** Node gives a syntax error's file and line, when it does, only at the top of the stack. */
 function getLocation(err: unknown): string | undefined {
   if (!(err instanceof SyntaxError)) return undefined;
-  return /^(?:file:\/\/)?(\S.*:\d+)\r?\n/.exec(err.stack ?? "")?.[1];
+  const location = /^(?:file:\/\/)?(\S.*:\d+)\r?\n/.exec(err.stack ?? "")?.[1];
+  return location?.replace(new RegExp(String.raw`\?${VERSION_QUERY}=[\da-f]+`), "");
 }
 
 function explainTypeScriptFailure(err: unknown): string | undefined {

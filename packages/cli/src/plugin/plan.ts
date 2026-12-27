@@ -109,7 +109,7 @@ function findPortProblems(
   const builtin = services.filter(([, { type }]) => !plugins.has(type));
   const planned = services.filter(([name]) => plans.has(name));
   const builtinClaims = collectPortClaims({ ...config, services: Object.fromEntries(builtin) });
-  const plannedServices = toPlannedServices(plans);
+  const plannedServices = toPlannedServices(plans, config.services);
   const plannedClaims = planned.flatMap(([name, service]) =>
     servicePortClaims(name, service, plannedServices),
   );

@@ -1,16 +1,15 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, mock } from "bun:test";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import type { WorkspaceConfig } from "@lo1/sdk";
+import type { Plugin, ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import {
   buildReadyJson,
   formatReadySummary,
   recordedHandle,
-  recordReplacement,
   shutDownOnSignals,
   startWatching,
   sudoReasons,
@@ -20,7 +19,7 @@ import type { PlannedServices } from "../../src/discovery/ports";
 import { startProcess } from "../../src/runner/process";
 import type { ServiceHandle } from "../../src/orchestrator/service";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
-import { readState, writeState } from "../../src/orchestrator/state";
+import { readState, removeState, writeState } from "../../src/orchestrator/state";
 
 const config: WorkspaceConfig = {
   version: "1",
@@ -79,7 +78,7 @@ describe("formatReadySummary", () => {
   it("should show the URL of a service whose port only its plugin knows", () => {
     const db = { ...config.services.api, type: "postgres", port: undefined };
     const planned: PlannedServices = {
-      db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
+      db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
     };
     const started = {
       ...result,
@@ -102,7 +101,7 @@ describe("sudoReasons", () => {
     services: { db: { type: "postgres", path: ".", mode: "dev", dependsOn: [], initTask: false } },
   };
   const plannedServices: PlannedServices = {
-    db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
+    db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 5432 } } },
   };
 
   it("should need the hosts file for a port that only a plugin's plan has", () => {
@@ -137,49 +136,6 @@ describe("buildReadyJson", () => {
       ],
       logs: join("/ws", ".lo1", "logs"),
     });
-  });
-});
-
-describe("recordReplacement", () => {
-  it("points the state file at the restarted process and keeps the other services", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "lo1-up-"));
-    await writeState(
-      {
-        workspaceName: "shop",
-        projectName: "lo1-shop",
-        fileArgs: [],
-        workspaceDir: dir,
-        services: {
-          api: { runner: "process", pid: 100 },
-          web: { runner: "process", pid: 200 },
-        },
-      },
-      dir,
-    );
-
-    await recordReplacement(dir, {
-      serviceName: "api",
-      type: "process",
-      pid: 300,
-      running: true,
-      stop: async () => {},
-    });
-
-    const state = await readState(dir);
-    expect(state?.services).toEqual({
-      api: { runner: "process", pid: 300 },
-      web: { runner: "process", pid: 200 },
-    });
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  it("does nothing once the workspace is gone", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "lo1-up-"));
-
-    await recordReplacement(dir, { serviceName: "api", type: "process", pid: 1, running: true, stop: async () => {} });
-
-    expect(await readState(dir)).toBeNull();
-    await rm(dir, { recursive: true, force: true });
   });
 });
 
@@ -342,6 +298,138 @@ describe("startWatching", () => {
       kind: "error",
       message: "Watching for changes failed to start: no watcher",
     });
+  });
+
+  type WatchedRun = {
+    /** What the plugin's watcher asks for. */
+    action: "restart" | "prepare";
+    times?: number;
+    plugin?: Partial<Plugin>;
+    /** What has changed for `db` in lo1.yaml since lo1 up started. */
+    changes?: Partial<ServiceConfig>;
+    /** Whether the workspace is still running when the watcher asks. */
+    isRunning?: boolean;
+  };
+
+  /** Watches `db`, a plugin's process, until lo1 has dealt with every signal. */
+  async function watchOnce({
+    action,
+    times = 1,
+    plugin: overrides,
+    changes,
+    isRunning = true,
+  }: WatchedRun) {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-watch-"));
+    const signalled = Promise.withResolvers<void>();
+    const plugin: Plugin = {
+      api: 1,
+      plan: () => ({ run: { kind: "process", command: "sleep 30" } }),
+      ...overrides,
+      watch: async function* () {
+        for (let i = 0; i < times; i++) yield { action, reason: "seed changed" };
+        // Asked for the next one only once lo1 has dealt with that.
+        signalled.resolve();
+      },
+    };
+    const service = { type: "box", path: ".", mode: "dev" as const, dependsOn: [], initTask: false };
+    const started = {
+      handles: [],
+      config: { version: "1", name: "shop", services: { db: { ...service, plugin: { size: 1 } } } },
+      registry: { endpoints: new Map() },
+      plugins: new Map([["box", plugin]]),
+      plannedServices: { db: { kind: "process" } },
+      pluginEnvVars: {},
+      compose: { projectName: "lo1-shop", fileArgs: [], cwd: dir },
+    } as unknown as Parameters<typeof startWatching>[0];
+    try {
+      const db = { type: "box", path: ".", plugin: { size: 2 }, ...changes };
+      const lo1Yaml = { version: "1", name: "shop", services: { db } };
+      await writeFile(join(dir, "lo1.yaml"), JSON.stringify(lo1Yaml));
+      const { compose, plannedServices } = started;
+      const state = { ...compose, workspaceName: "shop", workspaceDir: dir, plannedServices };
+      const services = { web: { runner: "process" as const, pid: 99_999_999 } };
+      if (isRunning) await writeState({ ...state, services }, dir);
+
+      const events: OrchestratorEvent[] = [];
+      const watcher = startWatching(started, dir, new AbortController().signal, (e) => events.push(e));
+      await signalled.promise;
+      await watcher?.stop();
+      const [handle] = started.handles;
+      return { events, handle, wasRunning: handle?.running, state: await readState(dir) };
+    } finally {
+      await Promise.all(started.handles.map((handle) => handle.stop()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("should read lo1.yaml again before it acts on a watcher's signal", async () => {
+    let settings: unknown;
+
+    const { events } = await watchOnce({
+      action: "prepare",
+      plugin: { prepare: async (context) => void (settings = context.config) },
+    });
+
+    expect(settings).toEqual({ size: 2 });
+    expect(events).toEqual([{ kind: "phase", phase: "Preparing db: seed changed" }]);
+  });
+
+  it("should leave services alone once lo1 down has run in another terminal", async () => {
+    const prepare = mock(async () => {});
+
+    const { events } = await watchOnce({
+      action: "prepare",
+      plugin: { prepare },
+      isRunning: false,
+    });
+
+    expect(prepare).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      kind: "error",
+      message: expect.stringContaining("No running workspace found"),
+    });
+  });
+
+  it("should record the new process after a restart", async () => {
+    const { handle, wasRunning, state } = await watchOnce({ action: "restart" });
+
+    expect(wasRunning).toBe(true);
+    expect(state?.services).toEqual({
+      web: { runner: "process", pid: 99_999_999 },
+      db: { runner: "process", pid: handle.pid },
+    });
+  });
+
+  it("should not leave the process id of a service that has become an init task", async () => {
+    const { events, state } = await watchOnce({
+      action: "restart",
+      plugin: { plan: () => ({ run: { kind: "process", command: "true" } }) },
+      changes: { initTask: true },
+    });
+
+    expect(events).toContainEqual({ kind: "service", service: "db", status: "completed" });
+    expect(Object.keys(state?.services ?? {})).toEqual(["web"]);
+  });
+
+  it("should stop the new process when lo1 down has run during the restart", async () => {
+    const { events, wasRunning, state } = await watchOnce({
+      action: "restart",
+      plugin: { beforeStart: ({ workspace }) => removeState(workspace.dir) },
+    });
+
+    expect(wasRunning).toBe(false);
+    expect(state).toBeNull();
+    expect(events).toContainEqual({
+      kind: "error",
+      message: expect.stringContaining("so its new instance has been stopped"),
+    });
+  });
+
+  it("should record each restart in turn", async () => {
+    const { events, handle, state } = await watchOnce({ action: "restart", times: 2 });
+
+    expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
+    expect(state?.services.db).toEqual({ runner: "process", pid: handle.pid });
   });
 });
 

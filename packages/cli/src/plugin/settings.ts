@@ -1,7 +1,7 @@
 import type { Plugin, ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import { ConfigError, formatIssues, type ConfigIssue } from "../config/loader";
 import { createLog } from "../debug";
-import { describeImportError, getMessage, importFile } from "./import";
+import { describeImportError, getMessage, importLatestFile } from "./import";
 
 const debug = createLog("plugin:settings");
 
@@ -64,7 +64,7 @@ async function resolveSettings(
 }
 
 async function readModule(file: string, workspaceDir: string): Promise<Record<string, unknown>> {
-  const { default: exported } = await importFile(file, workspaceDir);
+  const { default: exported } = await importLatestFile(file, workspaceDir);
   if (exported === undefined) throw new Error("it has no default export");
 
   const settings: unknown = typeof exported === "function" ? await exported() : exported;

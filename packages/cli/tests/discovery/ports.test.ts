@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { ContainerPort, ServiceConfig, ServicePlan } from "@lo1/sdk";
+import type { ContainerPort, ContainerRun, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import { serviceAddress, toPlannedServices } from "../../src/discovery/ports";
 
 const service: ServiceConfig = {
@@ -20,7 +20,11 @@ const planWith = (ports?: Record<string, ContainerPort>): ServicePlan => ({
   },
 });
 const addressOf = (plan: ServicePlan, overrides: Partial<ServiceConfig> = {}) =>
-  serviceAddress("db", { ...service, ...overrides }, toPlannedServices(new Map([["db", plan]])));
+  serviceAddress(
+    "db",
+    { ...service, ...overrides },
+    toPlannedServices(new Map([["db", plan]]), { db: service }),
+  );
 
 describe("serviceAddress", () => {
   it("should use lo1.yaml for a service without a plan", () => {
@@ -70,6 +74,12 @@ describe("serviceAddress", () => {
     });
   });
 
+  it("should keep a running process's port when lo1.yaml has since changed it", () => {
+    const planned = { db: { kind: "process" as const, port: 4000 } };
+
+    expect(serviceAddress("db", service, planned)).toMatchObject({ port: 4000, hostPort: 4000 });
+  });
+
   it("should have no address for a skipped service", () => {
     expect(addressOf(planWith({ main: { port: 5432 } }), { mode: "skip" })).toBeUndefined();
   });
@@ -79,5 +89,29 @@ describe("serviceAddress", () => {
       hostPort: 9999,
       mode: "dev",
     });
+  });
+});
+
+describe("toPlannedServices", () => {
+  it("should have a process's port from lo1.yaml, so that a restart can tell if it changes", () => {
+    const plans = new Map([["db", { run: { kind: "process" as const, command: "serve" } }]]);
+
+    expect(toPlannedServices(plans, { db: service })).toEqual({
+      db: { kind: "process", port: 9999 },
+    });
+    expect(toPlannedServices(plans, { db: { ...service, port: undefined } })).toEqual({
+      db: { kind: "process" },
+    });
+  });
+
+  it("should list containers in one order, so that a plan that only reorders them is the same", () => {
+    const main = { image: "db:1" };
+    const ui = { image: "ui:1" };
+    const planned = (containers: ContainerRun["containers"]) =>
+      toPlannedServices(new Map([["db", { run: { kind: "containers", containers } }]]), {
+        db: service,
+      });
+
+    expect(planned({ ui, main })).toEqual(planned({ main, ui }));
   });
 });

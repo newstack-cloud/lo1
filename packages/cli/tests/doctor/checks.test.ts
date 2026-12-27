@@ -117,7 +117,7 @@ describe("runDoctor", () => {
       makeDeps({
         loadConfig: async () => ({ ...config, services: { db } }),
         loadPlannedServices: async () => ({
-          db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+          db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
         }),
         probePort: async (port) => port === 15432,
       }),

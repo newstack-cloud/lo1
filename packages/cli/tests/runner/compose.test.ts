@@ -10,6 +10,7 @@ import {
   composeLogs,
   checkComposeYaml,
   composeDown,
+  composeStop,
   composePs,
   ComposeExecError,
   type ExecFn,
@@ -151,6 +152,23 @@ describe("composeUp", () => {
     const args = spawnMock.mock.calls[0][1] as string[];
     const lastArg = args[args.length - 1];
     expect(lastArg).toBe("--build");
+  });
+});
+
+describe("composeStop", () => {
+  it("should stop only the services it's given", async () => {
+    await composeStop({ ...defaultOptions, services: ["seed", "seed-ui"] }, execMock);
+
+    const [command, args, options] = execMock.mock.calls[0];
+    expect(command).toBe("docker");
+    expect(args.slice(-3)).toEqual(["stop", "seed", "seed-ui"]);
+    expect(options?.cwd).toBe("/workspace");
+  });
+
+  it("should not stop the whole project when it's given no services", async () => {
+    await composeStop({ ...defaultOptions, services: [] }, execMock);
+
+    expect(execMock).not.toHaveBeenCalled();
   });
 });
 

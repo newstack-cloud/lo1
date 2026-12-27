@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { load as parseYaml } from "js-yaml";
 import type { Plugin, PluginFactory, ServicePlan } from "@lo1/sdk";
 import { buildServiceEnv } from "../../src/discovery/registry";
-import { readComposeHelpers } from "../../src/compose/generate";
+import { readComposeHelpers, writeComposeFile } from "../../src/compose/generate";
 import { restartService, type RestartContext } from "../../src/orchestrator/restart";
 import {
   startService,
@@ -61,6 +61,8 @@ export type WorkspaceOptions = {
   proxy?: Record<string, unknown>;
   /** Stands in for running a command in a container. By default, that's an error. */
   execInContainer?: OrchestratorDeps["execInContainer"];
+  /** Stands in for having Compose check its file. By default, it accepts anything. */
+  checkComposeYaml?: OrchestratorDeps["checkComposeYaml"];
   /** Files to write, keyed by a path relative to the workspace. */
   files?: Record<string, string>;
 };
@@ -83,6 +85,8 @@ export type TestWorkspace = {
   events: OrchestratorEvent[];
   /** What each host process was last started with. */
   processes: Record<string, { command: string; env: Record<string, string> }>;
+  /** What each hook was last run with, by `<service>:<hook>`. */
+  hookEnv: Record<string, Record<string, string>>;
   /** Set a service's to have its process, or an init task's main container, exit with that code. */
   exitCodes: Record<string, number>;
   /** Host processes that nothing has stopped, by service name. */
@@ -90,7 +94,7 @@ export type TestWorkspace = {
   up(options?: UpOptions): Promise<StartResult>;
   /**
    * Restarts as `lo1 up` does while it's running. `lo1 restart` in another terminal
-   * has only `lo1.yaml` and the state file to go by, and needs tests of its own.
+   * has only `lo1.yaml` and the state file to go by: `tests/cli/restart.test.ts` covers it.
    */
   restart(name: string, started: StartResult): Promise<ServiceHandle>;
   watch(started: StartResult): { stop: () => Promise<void> };
@@ -104,6 +108,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
   const journal: string[] = [];
   const events: OrchestratorEvent[] = [];
   const processes: TestWorkspace["processes"] = {};
+  const hookEnv: TestWorkspace["hookEnv"] = {};
   const exitCodes: TestWorkspace["exitCodes"] = {};
   const runningProcesses: string[] = [];
 
@@ -119,7 +124,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     throw err;
   }
 
-  const serviceDeps = fakeServiceDeps(journal, processes, runningProcesses, exitCodes);
+  const serviceDeps = fakeServiceDeps(journal, processes, hookEnv, runningProcesses, exitCodes);
   const emit = (event: OrchestratorEvent) => void events.push(event);
   const restartContext = (started: StartResult): RestartContext => ({
     ...started,
@@ -129,6 +134,9 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     deps: {
       startService: (serviceOptions) => startService(serviceOptions, serviceDeps),
       executeHook: serviceDeps.executeHook,
+      checkComposeYaml: options.checkComposeYaml ?? (async () => {}),
+      writeComposeFile,
+      execInContainer: options.execInContainer ?? refuseExec,
     },
   });
 
@@ -137,6 +145,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     journal,
     events,
     processes,
+    hookEnv,
     exitCodes,
     runningProcesses,
     up: (upOptions = {}) =>
@@ -149,6 +158,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
         },
         {
           ...fakeOrchestratorDeps(journal, serviceDeps, upOptions),
+          ...(options.checkComposeYaml && { checkComposeYaml: options.checkComposeYaml }),
           ...(options.execInContainer && { execInContainer: options.execInContainer }),
         },
       ),
@@ -210,6 +220,10 @@ type RealDeps =
   | "findPortConflicts"
   | "initLogDir";
 
+const refuseExec: OrchestratorDeps["execInContainer"] = async () => {
+  throw new Error("The test workspace has no execInContainer. Give createWorkspace one");
+};
+
 function fakeOrchestratorDeps(
   journal: string[],
   serviceDeps: StartServiceDeps,
@@ -228,9 +242,7 @@ function fakeOrchestratorDeps(
     applyHosts: async () => {},
     removeHosts: async () => {},
     trustCaddyCa: async () => {},
-    execInContainer: async () => {
-      throw new Error("The test workspace has no execInContainer. Give createWorkspace one");
-    },
+    execInContainer: refuseExec,
     startService: withoutRunning
       ? async ({ serviceName }) => {
           journal.push(`run ${serviceName}`);
@@ -243,6 +255,7 @@ function fakeOrchestratorDeps(
 function fakeServiceDeps(
   journal: string[],
   processes: TestWorkspace["processes"],
+  hookEnv: TestWorkspace["hookEnv"],
   runningProcesses: string[],
   exitCodes: TestWorkspace["exitCodes"],
 ): StartServiceDeps {
@@ -260,6 +273,7 @@ function fakeServiceDeps(
         record(waitForExit.includes(service) ? "finished" : "healthy", [service]);
       }),
     composeLogs: () => ({ kill: () => {} }),
+    composeStop: async ({ services }) => record("compose-stop", services),
     startProcess: ({ serviceName, command, env }) => {
       record("start", [serviceName]);
       processes[serviceName] = { command, env };
@@ -286,7 +300,8 @@ function fakeServiceDeps(
         detach: () => {},
       };
     },
-    executeHook: async (hookName) => {
+    executeHook: async (hookName, _command, { env }) => {
+      hookEnv[hookName] = env;
       // Named "<service>:<hook>", or "workspace:<hook>" for the workspace's own.
       const [service, hook] = hookName.split(":");
       journal.push(`${hook} ${service}`);

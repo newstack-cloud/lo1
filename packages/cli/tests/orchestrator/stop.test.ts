@@ -280,7 +280,7 @@ describe("stopWorkspace", () => {
           workspaceDir: "/workspace",
           services: {},
           plannedServices: {
-            db: { kind: "containers" as const, ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+            db: { kind: "containers" as const, containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
           },
         }),
       ),
