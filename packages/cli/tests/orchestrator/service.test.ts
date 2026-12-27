@@ -61,6 +61,7 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
     composeLogs: mock(() => ({ kill: mock(() => {}) })),
+    composeStop: mock(() => Promise.resolve()),
     findComposeHelpers: mock(() => Promise.resolve([] as string[])),
     ...overrides,
   };
@@ -229,7 +230,7 @@ describe("startService", () => {
     });
 
     await expect(startService(options, makeDeps())).rejects.toThrow(
-      /"cache" has type "redis", which a plugin provides.*Run lo1 up again/,
+      '"cache" has type "redis", but no plugin planned what to run',
     );
   });
 
@@ -527,6 +528,87 @@ describe("startService", () => {
 
     const [started] = (deps.startProcess as ReturnType<typeof mock>).mock.results;
     expect(started.value.stop).toHaveBeenCalledTimes(1);
+  });
+
+  describe("on a restart", () => {
+    const failing = (reason: string) => mock(() => Promise.reject(new Error(reason)));
+    const stopOf = (deps: StartServiceDeps) =>
+      (deps.startProcess as ReturnType<typeof mock>).mock.results[0].value.stop;
+
+    it.each([
+      ["never gets ready", { waitForReady: failing("timed out") }, "timed out"],
+      ["has a postStart hook that fails", { executeHook: failing("exit 3") }, "exit 3"],
+    ])("should leave a new process running when it %s", async (_case, failure, reason) => {
+      const config = makeConfig({
+        api: { readinessProbe: "http://localhost:3000", hooks: { postStart: "./warm.sh" } },
+      });
+      const deps = makeDeps(failure);
+      const options = makeOptions({ serviceConfig: config.services.api, config, recreate: true });
+
+      await expect(startService(options, deps)).rejects.toThrow(reason);
+
+      expect(stopOf(deps)).not.toHaveBeenCalled();
+    });
+
+    it("should stop a new process that can't be saved, since nothing else could", async () => {
+      const deps = makeDeps();
+      const options = makeOptions({ recreate: true, onStarted: failing("disk full") });
+
+      await expect(startService(options, deps)).rejects.toThrow("disk full");
+
+      expect(stopOf(deps)).toHaveBeenCalledTimes(1);
+    });
+
+    it("should stop an init task on Ctrl+C", async () => {
+      const config = makeConfig({ api: { initTask: true } });
+      const deps = makeDeps();
+      const options = makeOptions({
+        serviceConfig: config.services.api,
+        config,
+        recreate: true,
+        signal: AbortSignal.abort(),
+      });
+
+      await expect(startService(options, deps)).rejects.toThrow("aborted");
+
+      expect(stopOf(deps)).toHaveBeenCalledTimes(1);
+    });
+
+    describe("of a service in a container", () => {
+      const failToFinish = async (
+        initTask: boolean,
+        recreate: boolean,
+        step: "composeUp" | "composeWait" = "composeWait",
+      ) => {
+        const config = makeConfig({
+          api: { mode: "container", containerImage: "api:1", initTask },
+        });
+        const deps = makeDeps({ [step]: failing("interrupted") });
+        const options = makeOptions({ serviceConfig: config.services.api, config, compose, recreate });
+        await expect(startService(options, deps)).rejects.toThrow("interrupted");
+        return deps.composeStop;
+      };
+
+      it("should stop an init task's container when it doesn't finish", async () => {
+        const composeStop = await failToFinish(true, true);
+
+        expect(composeStop).toHaveBeenCalledWith({ ...compose, services: ["api"] });
+      });
+
+      it("should stop what Compose had started of an init task when it's interrupted", async () => {
+        const composeStop = await failToFinish(true, true, "composeUp");
+
+        expect(composeStop).toHaveBeenCalledWith({ ...compose, services: ["api"] });
+      });
+
+      it("should leave any other container running", async () => {
+        expect(await failToFinish(false, true)).not.toHaveBeenCalled();
+      });
+
+      it("should leave stopping an init task's container to composeDown in lo1 up", async () => {
+        expect(await failToFinish(true, false)).not.toHaveBeenCalled();
+      });
+    });
   });
 
   it("should stop process and throw when readinessProbe fails", async () => {

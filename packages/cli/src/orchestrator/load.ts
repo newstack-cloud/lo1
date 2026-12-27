@@ -67,7 +67,7 @@ export async function loadWorkspace(
   const fileServices = await readComposeFileServices(deps, config, workspaceDir);
   for (const name of extraServices) fileServices.set(name, "one in the extraCompose file");
   const plans = await planServices(config, plugins, workspaceDir, fileServices);
-  const plannedServices = toPlannedServices(plans);
+  const plannedServices = toPlannedServices(plans, config.services);
   const registry = deps.buildEndpointRegistry(config, plannedServices);
   const composeResult = deps.generateCompose(config, plans);
   await checkPlannedContainers(deps, composeResult, plans, workspaceDir);
@@ -110,7 +110,8 @@ export async function loadPlannedServices(
 
   const loaded = await loadNeededPlugins(names, config, workspaceDir, emit);
   validatePluginTypes(config, loaded.plugins, names);
-  return toPlannedServices(await planServices(loaded.config, loaded.plugins, workspaceDir));
+  const plans = await planServices(loaded.config, loaded.plugins, workspaceDir);
+  return toPlannedServices(plans, config.services);
 }
 
 /** The variables that a service's plugin sets for its process, from asking it to plan again. */

@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertCanRestart, restartServices } from "../../src/cli/commands/restart";
+import { assertCanRestart, createServiceRecord, restartServices } from "../../src/cli/commands/restart";
 import { initLogDir } from "../../src/logs/writer";
 import { readState, removeState, writeState } from "../../src/orchestrator/state";
-import type { WorkspaceState } from "../../src/orchestrator/types";
+import { defaultRestartDeps } from "../../src/orchestrator/restart";
+import type { ServiceHandle, StartServiceOptions } from "../../src/orchestrator/service";
+import { stopHostProcesses } from "../../src/orchestrator/stop";
+import type { ServiceState, WorkspaceState } from "../../src/orchestrator/types";
+import { isTreeAlive } from "../../src/runner/process-tree";
 
 describe("assertCanRestart", () => {
   const { signal } = new AbortController();
@@ -51,6 +55,85 @@ describe("assertCanRestart", () => {
   });
 });
 
+describe("createServiceRecord", () => {
+  const previous = { runner: "process" as const, pid: 100 };
+  const handle: ServiceHandle = {
+    serviceName: "api",
+    type: "process",
+    pid: 300,
+    running: true,
+    stop: async () => {},
+  };
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "lo1-restart-"));
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  const writeServices = (services: WorkspaceState["services"]) =>
+    writeState(
+      { workspaceName: "shop", projectName: "lo1-shop", fileArgs: [], workspaceDir: dir, services },
+      dir,
+    );
+
+  it("should save the new process and leave the other services as they are now", async () => {
+    await writeServices({ api: previous, web: { runner: "process", pid: 200 } });
+
+    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(true);
+
+    expect((await readState(dir))?.services).toEqual({
+      api: { runner: "process", pid: 300 },
+      web: { runner: "process", pid: 200 },
+    });
+  });
+
+  it("should save nothing once lo1 down has removed the state", async () => {
+    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(false);
+
+    expect(await readState(dir)).toBeNull();
+  });
+
+  it("should save nothing over what another lo1 up has started", async () => {
+    const services = { api: { runner: "process" as const, pid: 999 } };
+    await writeServices(services);
+
+    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(false);
+
+    expect((await readState(dir))?.services).toEqual(services);
+  });
+
+  it("should take out an init task that finished while it was being saved", async () => {
+    await writeServices({});
+    let checks = 0;
+    const finishing: ServiceHandle = {
+      ...handle,
+      get running() {
+        return checks++ === 0;
+      },
+    };
+    const record = createServiceRecord(dir, "api", undefined);
+
+    await record.save(finishing);
+    expect(await record.save(finishing)).toBe(true);
+
+    expect((await readState(dir))?.services).toEqual({});
+  });
+
+  it.each([
+    ["take out a process that has ended", 99_999_999, false],
+    ["keep a process that's still running", process.pid, true],
+  ])("should %s", async (_case, pid, isKept) => {
+    const running: ServiceState = { runner: "process", pid };
+    await writeServices({ api: running, web: previous });
+
+    await createServiceRecord(dir, "api", running).forgetEnded();
+
+    const expected: WorkspaceState["services"] = isKept ? { api: running, web: previous } : { web: previous };
+    expect((await readState(dir))?.services).toEqual(expected);
+  });
+});
+
 describe("restartServices", () => {
   it("should use the addresses that plugins planned when the workspace started", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-restart-")));
@@ -72,7 +155,7 @@ describe("restartServices", () => {
         workspaceDir: dir,
         services: {},
         plannedServices: {
-          db: { kind: "containers", ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
+          db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } },
         },
       };
       await writeState(state, dir);
@@ -81,9 +164,190 @@ describe("restartServices", () => {
       await restartServices(["migrate"], dir, new AbortController().signal);
 
       expect(await readFile(join(dir, "url"), "utf-8")).toBe("http://localhost:15432");
-      expect((await readState(dir))?.plannedServices).toEqual(state.plannedServices);
+      const latest = await readState(dir);
+      expect(latest?.plannedServices).toEqual(state.plannedServices);
+      // It has finished, so its pid could be something else's by now.
+      expect(latest?.services).toEqual({});
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  describe("with services that a plugin plans", () => {
+    const PLUGIN = `
+      export default () => ({
+        api: 1,
+        plan: ({ config }) => ({
+          run: { kind: "process", command: config.command, env: { KEY: "k" } },
+        }),
+        prepare: async ({ config }) => {
+          if (config.fails) throw new Error("bad seed");
+        },
+      });`;
+    const sleeper = (settings = {}) => ({
+      type: "box",
+      path: ".",
+      plugin: { command: "sleep 30", ...settings },
+    });
+
+    let dir: string;
+    beforeEach(async () => {
+      dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-restart-")));
+      await writeFile(join(dir, "box.mjs"), PLUGIN);
+      await initLogDir(dir);
+    });
+    afterEach(async () => {
+      await stopHostProcesses(dir);
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    async function writeWorkspace(
+      services: Record<string, object>,
+      state: Pick<WorkspaceState, "services" | "plannedServices">,
+    ) {
+      const plugins = { box: "./box.mjs" };
+      const lo1Yaml = { version: "1", name: "shop", proxy: { enabled: false }, plugins, services };
+      await writeFile(join(dir, "lo1.yaml"), JSON.stringify(lo1Yaml));
+      await writeState(
+        { workspaceName: "shop", projectName: "lo1-shop", fileArgs: [], workspaceDir: dir, ...state },
+        dir,
+      );
+    }
+    const restart = (...names: string[]) =>
+      restartServices(names, dir, new AbortController().signal);
+    const recordedPid = async (name: string) => (await readState(dir))?.services[name]?.pid;
+    const isRecordedAlive = async (name: string) => {
+      const pid = await recordedPid(name);
+      return pid !== undefined && isTreeAlive(pid);
+    };
+
+    it("should run what the plugin plans now, and record the new process", async () => {
+      const command = `node -e "fs.writeFileSync('out', process.env.KEY); setTimeout(() => {}, 30000)"`;
+      await writeWorkspace(
+        { search: sleeper({ command }) },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+
+      await restart("search");
+
+      expect(await isRecordedAlive("search")).toBe(true);
+      const readOutput = () => readFile(join(dir, "out"), "utf-8").catch(() => "");
+      for (let i = 0; i < 200 && !(await readOutput()); i++) await Bun.sleep(10);
+      expect(await readOutput()).toBe("k");
+    });
+
+    it("should leave the new process running and recorded when prepare fails", async () => {
+      await writeWorkspace(
+        { search: sleeper({ fails: true }) },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+
+      await expect(restart("search")).rejects.toThrow(
+        /bad seed\nlo1 has left the new instance of "search" as it is/,
+      );
+
+      expect(await isRecordedAlive("search")).toBe(true);
+    });
+
+    it("should forget the old process when the new one can't start", async () => {
+      await writeWorkspace(
+        { search: sleeper() },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+      await restart("search");
+      const oldPid = await recordedPid("search");
+      await rm(join(dir, ".lo1", "logs"), { recursive: true });
+
+      await expect(restart("search")).rejects.toThrow("ENOENT");
+
+      expect(isTreeAlive(oldPid!)).toBe(false);
+      expect((await readState(dir))?.services).toEqual({});
+    });
+
+    it("should not restart the next service after Ctrl+C", async () => {
+      const controller = new AbortController();
+      const process = { kind: "process" as const };
+      await writeWorkspace(
+        { search: sleeper(), queue: sleeper() },
+        { services: {}, plannedServices: { search: process, queue: process } },
+      );
+      const started: string[] = [];
+      const startService = async ({ serviceName }: StartServiceOptions): Promise<ServiceHandle> => {
+        started.push(serviceName);
+        controller.abort();
+        return { serviceName, type: "process", running: true, stop: async () => {} };
+      };
+
+      await expect(
+        restartServices(["search", "queue"], dir, controller.signal, {
+          ...defaultRestartDeps,
+          startService,
+        }),
+      ).rejects.toThrow('interrupted before "queue"');
+
+      expect(started).toEqual(["search"]);
+    });
+
+    it("should stop the new process when lo1 down has run during the restart", async () => {
+      await writeWorkspace(
+        { search: { ...sleeper(), hooks: { postStart: "echo > warmed" } } },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+      let pid: number | undefined;
+      const startService: typeof defaultRestartDeps.startService = (options) =>
+        defaultRestartDeps.startService({
+          ...options,
+          onStarted: async (handle) => {
+            pid = handle.pid;
+            await removeState(dir);
+            await options.onStarted?.(handle);
+          },
+        });
+
+      await expect(
+        restartServices(["search"], dir, new AbortController().signal, {
+          ...defaultRestartDeps,
+          startService,
+        }),
+      ).rejects.toThrow("so its new instance has been stopped");
+
+      expect(pid).toBeNumber();
+      expect(isTreeAlive(pid!)).toBe(false);
+      expect(await readdir(dir)).not.toContain("warmed");
+      expect(await readState(dir)).toBeNull();
+    });
+
+    it("should stop the new process when lo1 down removes its record later in the restart", async () => {
+      await writeWorkspace(
+        { search: sleeper() },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+      let started: ServiceHandle | undefined;
+      const startService: typeof defaultRestartDeps.startService = async (options) => {
+        started = await defaultRestartDeps.startService(options);
+        await removeState(dir);
+        return started;
+      };
+
+      await expect(
+        restartServices(["search"], dir, new AbortController().signal, {
+          ...defaultRestartDeps,
+          startService,
+        }),
+      ).rejects.toThrow("so its new instance has been stopped");
+
+      expect(isTreeAlive(started!.pid!)).toBe(false);
+    });
+
+    it("should restart nothing when one of the services can't be", async () => {
+      await writeWorkspace(
+        { search: sleeper(), queue: sleeper() },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+
+      await expect(restart("search", "queue")).rejects.toThrow(/"queue" needs lo1 up to run again/);
+
+      expect(await recordedPid("search")).toBeUndefined();
+    });
   });
 });

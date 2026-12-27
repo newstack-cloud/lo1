@@ -1,9 +1,14 @@
 import { describe, it, expect, mock } from "bun:test";
 import { resolve } from "node:path";
 import type { Plugin, ServiceConfig, WatchSignal, WorkspaceConfig } from "@lo1/sdk";
-import { restartService, type RestartContext } from "../../src/orchestrator/restart";
+import {
+  defaultRestartDeps,
+  prepareService,
+  restartService,
+  type RestartContext,
+} from "../../src/orchestrator/restart";
 import { watchPluginServices } from "../../src/orchestrator/watch";
-import type { ServiceHandle } from "../../src/orchestrator/service";
+import type { ServiceHandle, StartServiceOptions } from "../../src/orchestrator/service";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
 import { validateRestartTargets } from "../../src/cli/commands/restart";
 
@@ -25,7 +30,7 @@ const config: WorkspaceConfig = {
   services: {
     api: service({ port: 3000, hooks: { preStop: "./drain.sh" } }),
     seed: service({ initTask: true }),
-    orders: service({ type: "custom", mode: "container", containerImage: "orders:1" }),
+    orders: service({ type: "custom", command: undefined }),
     off: service({ mode: "skip" }),
   },
 };
@@ -41,20 +46,35 @@ function makeHandle(name: string, overrides: Partial<ServiceHandle> = {}): Servi
   };
 }
 
-function makeContext(overrides: Partial<RestartContext> = {}) {
+/** Stands in for starting a service: calls back as `startService` does, and gives a handle. */
+async function start(options: StartServiceOptions, handle: Partial<ServiceHandle>) {
+  await options.beforeStarting?.();
+  const started = makeHandle(options.serviceName, handle);
+  await options.onStarted?.(started);
+  return started;
+}
+
+type ContextOverrides = Partial<Omit<RestartContext, "deps">> & {
+  deps?: Partial<RestartContext["deps"]>;
+};
+
+function makeContext({ deps, ...overrides }: ContextOverrides = {}) {
   const events: OrchestratorEvent[] = [];
   const ctx: RestartContext = {
     config,
     workspaceDir: "/ws",
     registry: { endpoints: new Map() },
     plugins: new Map(),
+    plannedServices: { orders: { kind: "process" } },
     pluginEnvVars: { QUEUE_URL: "x" },
     compose: { projectName: "lo1-shop", fileArgs: [], cwd: "/ws" },
     detached: true,
     emit: (e) => events.push(e),
     deps: {
-      startService: mock((opts) => Promise.resolve(makeHandle(opts.serviceName, { pid: 2 }))),
+      ...defaultRestartDeps,
+      startService: mock((opts) => start(opts, { pid: 2 })),
       executeHook: mock((name) => Promise.resolve({ exitCode: 0, hookName: name })),
+      ...deps,
     },
     ...overrides,
   };
@@ -85,11 +105,12 @@ describe("restartService", () => {
       ...config,
       services: {
         ...config.services,
-        orders: service({ type: "custom", mode: "container", containerImage: "orders:1", hooks: { preStop: "./drain.sh" } }),
+        orders: service({ mode: "container", containerImage: "orders:1", hooks: { preStop: "./drain.sh" } }),
       },
     };
     const { ctx, events } = makeContext({
       config: withPreStop,
+      plannedServices: {},
       deps: {
         startService: mock((opts) => {
           calls.push("start");
@@ -117,14 +138,14 @@ describe("restartService", () => {
     expect(statuses(events)).toEqual(["starting", "started"]);
   });
 
-  it("should leave a service running when this version can't start it again", async () => {
+  it("should leave a service running when lo1.yaml no longer declares its plugin", async () => {
     const { ctx } = makeContext({
       config: { ...config, services: { orders: service({ type: "custom" }) } },
     });
     const running = makeHandle("orders", { type: "container" });
 
     await expect(restartService("orders", running, ctx)).rejects.toThrow(
-      /Run lo1 up again/,
+      /no matching plugin is declared/,
     );
 
     expect(running.stop).not.toHaveBeenCalled();
@@ -144,9 +165,68 @@ describe("restartService", () => {
   it("should rerun an init task without stopping anything and report it completed", async () => {
     const { ctx, events } = makeContext();
 
-    await restartService("seed", undefined, ctx);
+    await restartService("seed", makeHandle("seed", { type: "compose" }), ctx);
 
     expect(statuses(events)).toEqual(["starting", "completed"]);
+  });
+
+  it("should stop a process that lo1.yaml has since made an init task", async () => {
+    const { ctx } = makeContext();
+    const running = makeHandle("seed");
+
+    await restartService("seed", running, ctx);
+
+    expect(running.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("should keep the old instance when Ctrl+C interrupts its preStop hook", async () => {
+    const controller = new AbortController();
+    const executeHook = mock(async () => {
+      controller.abort();
+      throw new Error("hook was aborted");
+    });
+    const { ctx, events } = makeContext({ signal: controller.signal, deps: { executeHook } });
+    const running = makeHandle("api");
+
+    await expect(restartService("api", running, ctx)).rejects.toThrow("Restart interrupted");
+
+    expect(running.stop).not.toHaveBeenCalled();
+    expect(ctx.deps.startService).not.toHaveBeenCalled();
+    expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
+  });
+
+  describe("when a plugin runs the service", () => {
+    const contextFor = (plan: Plugin["plan"], overrides: ContextOverrides = {}) =>
+      makeContext({ plugins: new Map([["custom", { api: 1, plan }]]), ...overrides }).ctx;
+
+    it.each([
+      ["restart", (ctx: RestartContext) => restartService("orders", undefined, ctx)],
+      ["prepare", (ctx: RestartContext) => prepareService("orders", ctx)],
+    ])("should not wait on Ctrl+C for a plan that never finishes, on %s", async (_action, act) => {
+      const controller = new AbortController();
+      const plan = () => {
+        queueMicrotask(() => controller.abort());
+        return new Promise<never>(() => {});
+      };
+
+      await expect(act(contextFor(plan, { signal: controller.signal }))).rejects.toThrow(
+        "Restart interrupted",
+      );
+    });
+
+    it("should refuse when the process's port in lo1.yaml has changed", async () => {
+      const ctx = contextFor(() => ({ run: { kind: "process", command: "run" } }), {
+        config: { ...config, services: { orders: service({ type: "custom", port: 4001, command: undefined }) } },
+        plannedServices: { orders: { kind: "process", port: 4000 } },
+      });
+      const running = makeHandle("orders");
+
+      await expect(restartService("orders", running, ctx)).rejects.toThrow(
+        'Service "orders" needs lo1 up to run again, because its ports have changed',
+      );
+
+      expect(running.stop).not.toHaveBeenCalled();
+    });
   });
 
   it("should propagate a failed start", async () => {
@@ -164,7 +244,7 @@ describe("restartService", () => {
 function watchingPlugin(watch: Plugin["watch"]): Plugin {
   return {
     api: 1,
-    plan: () => ({ run: { kind: "containers", containers: { main: { image: "app" } } } }),
+    plan: () => ({ run: { kind: "process", command: "run" } }),
     watch,
   };
 }
@@ -237,7 +317,7 @@ describe("watchPluginServices", () => {
     const plugin = watchingPlugin(() => channel.iterable);
     const startService = mock()
       .mockImplementationOnce(() => Promise.reject(new Error("boom")))
-      .mockImplementation((opts) => Promise.resolve(makeHandle(opts.serviceName, { pid: 3 })));
+      .mockImplementation((opts) => start(opts, { pid: 3 }));
     const { ctx, events } = makeContext({
       plugins: new Map([["custom", plugin]]),
       deps: { startService, executeHook: mock((n) => Promise.resolve({ exitCode: 0, hookName: n })) },
@@ -260,8 +340,8 @@ describe("watchPluginServices", () => {
     const plugin = watchingPlugin(() => channel.iterable);
     let finishStart: () => void = () => {};
     const startService = mock(
-      (opts: { serviceName: string }) =>
-        new Promise<ServiceHandle>((r) => (finishStart = () => r(makeHandle(opts.serviceName, { pid: 4 })))),
+      (opts: StartServiceOptions) =>
+        new Promise<ServiceHandle>((r) => (finishStart = () => r(start(opts, { pid: 4 })))),
     );
     const { ctx } = makeContext({
       plugins: new Map([["custom", plugin]]),
@@ -337,6 +417,66 @@ describe("watchPluginServices", () => {
 
     expect(held.stop).toHaveBeenCalled();
     expect(recorded.stop).not.toHaveBeenCalled();
+  });
+
+  it("should restart with the config as it is now", async () => {
+    const channel = signalChannel();
+    const plugin = watchingPlugin(() => channel.iterable);
+    const { ctx } = makeContext({ plugins: new Map([["custom", plugin]]) });
+    const latest = { ...config, services: { orders: service({ type: "custom", command: undefined, env: { MODE: "new" } }) } };
+
+    const watcher = watchPluginServices([makeHandle("orders")], ctx, {
+      reload: async () => ({ config: latest, registry: ctx.registry }),
+    });
+    channel.send({ action: "restart", reason: "changed" });
+    await new Promise((r) => setTimeout(r, 20));
+    await watcher.stop();
+
+    const [options] = (ctx.deps.startService as ReturnType<typeof mock>).mock.calls[0];
+    expect(options.serviceConfig.env).toEqual({ MODE: "new" });
+  });
+
+  it("should leave the service running when the config can't be read", async () => {
+    const channel = signalChannel();
+    const plugin = watchingPlugin(() => channel.iterable);
+    const { ctx, events } = makeContext({ plugins: new Map([["custom", plugin]]) });
+    const held = makeHandle("orders");
+
+    const watcher = watchPluginServices([held], ctx, {
+      reload: () => Promise.reject(new Error("bad indentation")),
+    });
+    channel.send({ action: "restart", reason: "changed" });
+    await new Promise((r) => setTimeout(r, 20));
+    await watcher.stop();
+
+    expect(events).toContainEqual({
+      kind: "error",
+      message: 'Restarting "orders" failed: bad indentation',
+    });
+    expect(held.stop).not.toHaveBeenCalled();
+  });
+
+  it("should not report a restart that Ctrl+C interrupts as a failure", async () => {
+    const channel = signalChannel();
+    const plugin = watchingPlugin(() => channel.iterable);
+    const controller = new AbortController();
+    const startService = mock(async () => {
+      controller.abort();
+      throw new Error("Startup aborted");
+    });
+    const { ctx, events } = makeContext({
+      plugins: new Map([["custom", plugin]]),
+      signal: controller.signal,
+      deps: { startService },
+    });
+
+    const watcher = watchPluginServices([makeHandle("orders")], ctx);
+    channel.send({ action: "restart", reason: "changed" });
+    await new Promise((r) => setTimeout(r, 20));
+    await watcher.stop();
+
+    expect(startService).toHaveBeenCalled();
+    expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
   });
 
   it("should stop the watchers it started when a later plugin fails to set up", () => {

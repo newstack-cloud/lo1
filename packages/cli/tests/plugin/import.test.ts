@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import {
   describeImportError,
   importFile,
+  importLatestFile,
   importPackage,
   isPath,
   PackageNotFoundError,
@@ -89,6 +90,12 @@ describe("importFile", () => {
   it("should import a file outside the workspace, by a relative or an absolute path", async () => {
     expect((await importFile("../shared.mjs", shop)).default).toBe("shared");
     expect((await importFile(join(root, "shared.mjs"), shop)).default).toBe("shared");
+  });
+});
+
+describe("importLatestFile", () => {
+  it("should name a file that doesn't exist", async () => {
+    await expect(importLatestFile("./missing.ts", shop)).rejects.toThrow("missing.ts");
   });
 });
 
@@ -180,8 +187,21 @@ describe.skipIf(!nodeRunsTypeScript)("importing on Node", () => {
     script = join(lo1, "run.mjs");
     await writeFile(
       script,
-      `import { describeImportError, importFile, importPackage, isPath } from "./import.mjs";
+      `import { describeImportError, importFile, importLatestFile, importPackage, isPath } from "./import.mjs";
       const [specifier, workspaceDir] = process.argv.slice(2);
+      if (process.argv[4]) {
+        // Imports a file, then again once it has other content but the same modified time.
+        const { utimesSync, writeFileSync } = await import("node:fs");
+        for (const content of process.argv.slice(4)) {
+          writeFileSync(specifier, content);
+          utimesSync(specifier, 1, 1);
+          await importLatestFile(specifier, workspaceDir).then(
+            (module) => console.log(module.default),
+            (err) => console.log(describeImportError(err)),
+          );
+        }
+        process.exit();
+      }
       const load = isPath(specifier) ? importFile : importPackage;
       await load(specifier, workspaceDir).then(
         (module) => console.log(module.default),
@@ -201,6 +221,27 @@ describe.skipIf(!nodeRunsTypeScript)("importing on Node", () => {
     ["an .mts file in a CommonJS package", "./commonjs/module.mts", "module"],
   ])("should import %s", (_case, specifier, expected) => {
     expect(run(specifier)).toBe(expected);
+  });
+
+  describe("a file that has changed since it was imported", () => {
+    const runWith = (...contents: string[]) => {
+      const file = join(root, "settings.ts");
+      const args = [script, file, shop, ...contents];
+      return spawnSync("node", args, { encoding: "utf-8" }).stdout.trim();
+    };
+
+    it("should be read again, even with the same modified time", () => {
+      const output = runWith("export default 1 as number;", "export default 2 as number;");
+
+      expect(output).toBe("1\n2");
+    });
+
+    it("should be named in an error as the user knows it", () => {
+      const output = runWith(`import { nope } from "node:fs";\nexport default nope;`);
+
+      expect(output).toContain("settings.ts:1)");
+      expect(output).not.toContain("?");
+    });
   });
 
   it.each(["./plugins/missing-brace.mjs", "./plugins/commonjs.cjs"])(

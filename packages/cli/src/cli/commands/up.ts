@@ -1,17 +1,26 @@
 import { Command } from "commander";
 import { spawn } from "node:child_process";
 import { platform } from "node:os";
-import { buildServiceState, startWorkspace } from "../../orchestrator/start";
+import { startWorkspace } from "../../orchestrator/start";
 import { hydrateHandles, stopHostProcesses, stopWorkspace } from "../../orchestrator/stop";
 import { watchPluginServices, type WatchHandle } from "../../orchestrator/watch";
 import { withWorkspaceLock } from "../../orchestrator/lock";
-import { readState, writeState } from "../../orchestrator/state";
-import { startService, type ServiceHandle } from "../../orchestrator/service";
-import { executeHook } from "../../hooks/executor";
+import { readState } from "../../orchestrator/state";
+import { defaultRestartDeps, untilInterrupted } from "../../orchestrator/restart";
+import type { ServiceHandle } from "../../orchestrator/service";
+import { buildEndpointRegistry } from "../../discovery/registry";
+import { resolvePluginSettings } from "../../plugin/settings";
 import { collectDomains, serviceUrl } from "../../proxy/domains";
 import { appendLog, logDir } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import type { LoadedServices, OrchestratorEvent, StartResult } from "../../orchestrator/types";
+import {
+  createServiceRecord,
+  describeLostRun,
+  loadRestartConfig,
+  requireRunningWorkspace,
+  type ServiceRecord,
+} from "./restart";
 import { reportStrayFailures } from "../stray-failures";
 
 function formatSeconds(ms: number): string {
@@ -199,20 +208,6 @@ export async function recordedHandle(
   return hydrateHandles({ ...state, services: { [name]: state.services[name] } })[0];
 }
 
-/** Points the state file at a service's new process after the watcher restarts it. */
-export async function recordReplacement(
-  workspaceDir: string,
-  handle: ServiceHandle,
-): Promise<void> {
-  const state = await readState(workspaceDir);
-  if (!state) return;
-  const { [handle.serviceName]: _previous, ...others } = state.services;
-  await writeState(
-    { ...state, services: { ...others, ...buildServiceState([handle]) } },
-    workspaceDir,
-  );
-}
-
 /**
  * Follows plugins' watch() in a foreground `lo1 up`. The workspace is already up
  * when this runs, so if a watcher fails to start, that's reported and the
@@ -223,7 +218,24 @@ export function startWatching(
   workspaceDir: string,
   signal: AbortSignal,
   onEvent: (event: OrchestratorEvent) => void,
+  modeOverride?: "dev" | "container",
 ): WatchHandle | undefined {
+  const records = new Map<string, ServiceRecord>();
+  const reload = async (name: string) => {
+    // `lo1 down` in another terminal may have stopped everything since.
+    const state = await requireRunningWorkspace(workspaceDir);
+    records.set(name, createServiceRecord(workspaceDir, name, state.services[name]));
+    const latest = await loadRestartConfig([name], workspaceDir, modeOverride);
+    const config = await untilInterrupted(
+      resolvePluginSettings(latest, result.plugins, workspaceDir, [name]),
+      signal,
+    );
+    return { config, registry: buildEndpointRegistry(config, result.plannedServices) };
+  };
+  const onReplaced = async (handle: ServiceHandle) => {
+    const name = handle.serviceName;
+    if (!(await records.get(name)?.save(handle))) throw describeLostRun(name);
+  };
   try {
     return watchPluginServices(
       result.handles,
@@ -232,16 +244,19 @@ export function startWatching(
         workspaceDir,
         registry: result.registry,
         plugins: result.plugins,
+        plannedServices: result.plannedServices,
         pluginEnvVars: result.pluginEnvVars,
         compose: result.compose,
         detached: false,
         signal,
         emit: onEvent,
-        deps: { startService, executeHook },
+        deps: defaultRestartDeps,
       },
       {
+        reload,
         runExclusive: (fn) => withWorkspaceLock(workspaceDir, fn, { signal }),
-        onReplaced: (handle) => recordReplacement(workspaceDir, handle),
+        onReplaced,
+        onFinished: async (name) => records.get(name)?.forgetEnded(),
         recordedHandle: (name) => recordedHandle(workspaceDir, name),
       },
     );
@@ -324,7 +339,7 @@ export const upCommand = new Command("up")
         return;
       }
 
-      const watcher = startWatching(result, workspaceDir, controller.signal, onEvent);
+      const watcher = startWatching(result, workspaceDir, controller.signal, onEvent, modeOverride);
       await waitForShutdownSignal(controller);
       // Let a restart under way finish, so teardown sees its new process.
       await watcher?.stop();

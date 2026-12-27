@@ -1,12 +1,34 @@
 import { resolve } from "node:path";
-import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
-import type { EndpointRegistry } from "../discovery/registry";
+import { isDeepStrictEqual } from "node:util";
+import type { Plugin, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
+import { replacePlannedContainers, writeComposeFile } from "../compose/generate";
 import { createLog } from "../debug";
+import { findPlannedService, toPlannedServices, type PlannedServices } from "../discovery/ports";
+import type { EndpointRegistry } from "../discovery/registry";
+import { Lo1Error } from "../errors";
+import { executeHook } from "../hooks/executor";
+import { createPluginLifecycle, type PluginLifecycle } from "../plugin/lifecycle";
+import { checkComposeYaml } from "../runner/compose";
+import { execInContainer } from "../runner/exec";
+import { planService } from "./load";
 import { runServicePreStop } from "./stop";
-import { selectRunner, type ComposeContext, type ServiceHandle } from "./service";
+import {
+  raceAbort,
+  selectRunner,
+  startService,
+  type ComposeContext,
+  type ServiceHandle,
+} from "./service";
 import type { OrchestratorDeps, OrchestratorEvent } from "./types";
 
 const debug = createLog("orchestrator:restart");
+
+export class RestartError extends Lo1Error {
+  constructor(message: string, code = "RestartError") {
+    super(message, code);
+    this.name = "RestartError";
+  }
+}
 
 /** Everything needed to start a service again outside the initial `lo1 up`. */
 export type RestartContext = {
@@ -14,70 +36,207 @@ export type RestartContext = {
   workspaceDir: string;
   registry: EndpointRegistry;
   plugins: Map<string, Plugin>;
+  /** What plugins planned when `lo1 up` started, which the proxy and other services rely on. */
+  plannedServices: PlannedServices;
   pluginEnvVars: Record<string, string>;
   compose: ComposeContext;
   /** Restarted host processes outlive the command that restarted them. */
   detached: boolean;
   signal?: AbortSignal;
   emit: (event: OrchestratorEvent) => void;
-  deps: Pick<OrchestratorDeps, "startService" | "executeHook">;
+  /**
+   * Called as soon as the new instance is running. Once this succeeds, a later error leaves it
+   * running, unless it's an init task.
+   */
+  onStarted?: (handle: ServiceHandle) => Promise<void>;
+  deps: Pick<
+    OrchestratorDeps,
+    "startService" | "executeHook" | "checkComposeYaml" | "writeComposeFile" | "execInContainer"
+  >;
 };
 
+export const defaultRestartDeps: RestartContext["deps"] = {
+  startService,
+  executeHook,
+  checkComposeYaml,
+  writeComposeFile,
+  execInContainer: (options) => execInContainer(options),
+};
+
+/** Stops waiting for a plugin on Ctrl+C, since its own code may never finish. */
+export async function untilInterrupted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  const result = await raceAbort(work, signal);
+  if (result === "aborted") throw new RestartError("Restart interrupted");
+  return result;
+}
+
 /**
- * Stops a service (running its preStop hook) and starts it again, waiting
- * for it to be ready. An init task is simply run again and waited on.
+ * Asks a service's plugin again what to run, so that changed settings take effect, and checks
+ * that a restart can apply it. This doesn't change anything itself and produces nothing for a
+ * built-in service.
+ */
+export async function planRestart(
+  name: string,
+  ctx: RestartContext,
+): Promise<ServicePlan | undefined> {
+  const plan = await untilInterrupted(
+    planService(name, ctx.config, ctx.plugins, ctx.workspaceDir),
+    ctx.signal,
+  );
+  const before = findPlannedService(ctx.plannedServices, name);
+  const after = plan && toPlannedServices(new Map([[name, plan]]), ctx.config.services)[name];
+  const change = describeChange(before, after);
+  if (change) {
+    throw new RestartError(`Service "${name}" needs lo1 up to run again, because ${change}`);
+  }
+
+  if (!plan) selectRunner(name, ctx.config.services[name]);
+
+  return plan;
+}
+
+type Planned = PlannedServices[string] | undefined;
+
+/** A change that reaches further than the service itself, such as to the proxy. */
+function describeChange(before: Planned, after: Planned): string | undefined {
+  if (isDeepStrictEqual(before, after)) return undefined;
+  if (!before) return "lo1 up didn't start it with a plugin";
+  if (!after) return "a plugin no longer runs it";
+  if (before.kind !== after.kind) {
+    return after.kind === "process"
+      ? "it has changed from containers to a process"
+      : "it has changed from a process to containers";
+  }
+
+  const hasOtherContainers =
+    before.kind === "containers" &&
+    after.kind === "containers" &&
+    !isDeepStrictEqual(before.containers, after.containers);
+
+  return hasOtherContainers ? "its set of containers has changed" : "its ports have changed";
+}
+
+/**
+ * Stops a service (running its preStop hook) and starts it again, waiting for it to be ready.
+ * An init task is simply run again and waited on. `plan` is what `planRestart` gave.
+ *
+ * What comes before a plugin's service starts runs while the old instance is still up, so
+ * that it's left running if any of that fails.
  */
 export async function restartService(
   name: string,
   current: ServiceHandle | undefined,
   ctx: RestartContext,
+  plan?: ServicePlan,
 ): Promise<ServiceHandle> {
   const serviceConfig = ctx.config.services[name];
   debug("restartService: %s (init task: %s)", name, serviceConfig.initTask);
-  // Checked first, so a service that can't be started again is left running.
-  selectRunner(name, serviceConfig);
+  const planned = plan ?? (await planRestart(name, ctx));
+  const composeYaml = planned && (await prepareComposeFile(name, planned, ctx));
 
-  if (current?.running && !serviceConfig.initTask) {
-    ctx.emit({ kind: "service", service: name, status: "stopping" });
-    await runServicePreStop({
-      handle: current,
+  const replaceCurrent = async () => {
+    // A finished init task has only its record left, but one still running is a process.
+    const isRunning = current?.running && (!serviceConfig.initTask || current.type === "process");
+    if (isRunning) await runPreStop(name, current, ctx, planned);
+    // From here on the old instance goes, so this is the last point at which it can be kept.
+    if (ctx.signal?.aborted) {
+      throw new RestartError(`Restart interrupted. "${name}" hasn't been restarted.`);
+    }
+
+    if (composeYaml) await ctx.deps.writeComposeFile(composeYaml, ctx.workspaceDir);
+    // `container` was recorded by lo1 0.5 or earlier, which ran plugin containers outside
+    // Compose. stop() removes it even when it has exited.
+    if (isRunning || current?.type === "container") {
+      await current.stop();
+      current.releaseLogs?.();
+    }
+    if (isRunning) ctx.emit({ kind: "service", service: name, status: "stopped" });
+    ctx.emit({ kind: "service", service: name, status: "starting" });
+  };
+  if (!planned) await replaceCurrent();
+
+  let hasStarted = false;
+  try {
+    const handle = await ctx.deps.startService({
+      serviceName: name,
+      serviceConfig,
       config: ctx.config,
-      workspaceDir: ctx.workspaceDir,
       registry: ctx.registry,
       pluginEnvVars: ctx.pluginEnvVars,
-      executeHook: ctx.deps.executeHook,
-      emit: ctx.emit,
+      workspaceDir: resolve(ctx.workspaceDir),
+      compose: ctx.compose,
+      ...(planned && {
+        plugin: createLifecycle(name, planned, ctx),
+        beforeStarting: replaceCurrent,
+      }),
+      detached: ctx.detached,
+      recreate: true,
       signal: ctx.signal,
+      onStarted: async (started) => {
+        await ctx.onStarted?.(started);
+        hasStarted = true;
+      },
+      onOutput: (line) => ctx.emit({ kind: "output", line }),
+      onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
     });
-    await current.stop();
-    current.releaseLogs?.();
-    ctx.emit({ kind: "service", service: name, status: "stopped" });
-  } else if (current?.type === "container") {
-    // Recorded by lo1 0.5 or earlier, which ran plugin containers outside
-    // Compose. stop() removes it even when it has exited.
-    await current.stop();
-    current.releaseLogs?.();
+    const status = serviceConfig.initTask ? "completed" : "started";
+    ctx.emit({ kind: "service", service: name, status });
+    return handle;
+  } catch (err) {
+    if (!hasStarted || serviceConfig.initTask) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new RestartError(`${message}\nlo1 has left the new instance of "${name}" as it is`);
   }
+}
 
-  ctx.emit({ kind: "service", service: name, status: "starting" });
-  const handle = await ctx.deps.startService({
-    serviceName: name,
-    serviceConfig,
+/** Has a plugin prepare a running service again, without restarting it. */
+export async function prepareService(name: string, ctx: RestartContext): Promise<void> {
+  const plan = await planRestart(name, ctx);
+  if (plan) await createLifecycle(name, plan, ctx).prepare();
+}
+
+async function runPreStop(
+  name: string,
+  current: ServiceHandle,
+  ctx: RestartContext,
+  plan?: ServicePlan,
+): Promise<void> {
+  ctx.emit({ kind: "service", service: name, status: "stopping" });
+  await runServicePreStop({
+    handle: current,
     config: ctx.config,
+    workspaceDir: ctx.workspaceDir,
     registry: ctx.registry,
     pluginEnvVars: ctx.pluginEnvVars,
-    workspaceDir: resolve(ctx.workspaceDir),
-    compose: ctx.compose,
-    detached: ctx.detached,
-    recreate: true,
+    // Only the lo1 that started it has the old instance's own.
+    plannedEnv: current.plannedEnv ?? (plan?.run.kind === "process" ? plan.run.env : undefined),
+    executeHook: ctx.deps.executeHook,
+    emit: ctx.emit,
     signal: ctx.signal,
-    onOutput: (line) => ctx.emit({ kind: "output", line }),
-    onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
   });
-  ctx.emit({
-    kind: "service",
-    service: name,
-    status: serviceConfig.initTask ? "completed" : "started",
+}
+
+/** The Compose file with the service's new containers, checked while the old ones still run. */
+async function prepareComposeFile(
+  name: string,
+  plan: ServicePlan,
+  ctx: RestartContext,
+): Promise<string | undefined> {
+  if (plan.run.kind !== "containers") return undefined;
+  const yaml = await replacePlannedContainers(name, plan, ctx);
+  const { projectName } = ctx.compose;
+  await ctx.deps.checkComposeYaml(yaml, { projectName, workspaceDir: ctx.workspaceDir });
+  return yaml;
+}
+
+function createLifecycle(name: string, plan: ServicePlan, ctx: RestartContext): PluginLifecycle {
+  const plugin = ctx.plugins.get(ctx.config.services[name].type);
+  if (!plugin) throw new RestartError(`No plugin provides service "${name}"`);
+  return createPluginLifecycle({
+    ...ctx,
+    name,
+    plugin,
+    plan,
+    execInContainer: ctx.deps.execInContainer,
   });
-  return handle;
 }

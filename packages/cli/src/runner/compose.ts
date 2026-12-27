@@ -302,6 +302,19 @@ export async function composeWait(
   }
 }
 
+/** Stops services' containers without removing them. Does nothing for those already stopped. */
+export async function composeStop(
+  options: Omit<ComposeExecOptions, "services"> & { services: string[] },
+  exec: ExecFn = defaultExec,
+): Promise<void> {
+  debug("composeStop: project=%s services=%o", options.projectName, options.services);
+  // Without a name, Compose would stop everything in the project.
+  if (options.services.length === 0) return;
+  await exec("docker", [...buildBaseArgs(options), "stop", ...options.services], {
+    cwd: options.cwd,
+  });
+}
+
 export async function composeDown(
   options: ComposeExecOptions & { clean?: boolean },
   exec: ExecFn = defaultExec,

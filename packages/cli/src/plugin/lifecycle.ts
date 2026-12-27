@@ -176,7 +176,7 @@ function refuseReferences(text: string): string {
 
 /** The service as the plugin's own code reaches it, which runs on the host. */
 function hostViewpoint({ name, plan, config }: PluginLifecycleOptions): Viewpoint {
-  const planned = toPlannedServices(new Map([[name, plan]]));
+  const planned = toPlannedServices(new Map([[name, plan]]), config.services);
   const service = planned[name];
   const proxyUrl = config.proxy?.enabled === false ? undefined : serviceUrl(config, name, planned);
 

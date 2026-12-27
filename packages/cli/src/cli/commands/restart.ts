@@ -1,29 +1,28 @@
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Command } from "commander";
-import type { WorkspaceConfig } from "@lo1/sdk";
+import type { ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { buildEndpointRegistry } from "../../discovery/registry";
-import { Lo1Error } from "../../errors";
-import { executeHook } from "../../hooks/executor";
 import { appendLog } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import { applyModeOverride, loadNeededPlugins } from "../../orchestrator/load";
-import { restartService } from "../../orchestrator/restart";
-import { startService } from "../../orchestrator/service";
+import {
+  defaultRestartDeps,
+  planRestart,
+  RestartError,
+  restartService,
+  untilInterrupted,
+  type RestartContext,
+} from "../../orchestrator/restart";
+import type { ServiceHandle } from "../../orchestrator/service";
 import { buildServiceState } from "../../orchestrator/start";
 import { readState, writeState } from "../../orchestrator/state";
 import { hydrateHandles } from "../../orchestrator/stop";
 import { withWorkspaceLock } from "../../orchestrator/lock";
-import type { OrchestratorEvent, WorkspaceState } from "../../orchestrator/types";
+import { isTreeAlive } from "../../runner/process-tree";
+import type { OrchestratorEvent, ServiceState, WorkspaceState } from "../../orchestrator/types";
 import { reportStrayFailures } from "../stray-failures";
-
-export class RestartError extends Lo1Error {
-  constructor(message: string, code = "RestartError") {
-    super(message, code);
-    this.name = "RestartError";
-  }
-}
 
 export function validateRestartTargets(names: string[], config: WorkspaceConfig): void {
   for (const name of names) {
@@ -50,7 +49,7 @@ function createRestartEventHandler(workspaceDir: string): (event: OrchestratorEv
   };
 }
 
-async function requireRunningWorkspace(workspaceDir: string): Promise<WorkspaceState> {
+export async function requireRunningWorkspace(workspaceDir: string): Promise<WorkspaceState> {
   const state = await readState(workspaceDir);
   if (!state) {
     throw new RestartError("No running workspace found. Start one with lo1 up.", "NoWorkspace");
@@ -95,45 +94,142 @@ export const restartCommand = new Command("restart")
     );
   });
 
+/** `lo1.yaml` as it is now, with the running workspace's `--mode`. */
+export async function loadRestartConfig(
+  names: string[],
+  workspaceDir: string,
+  modeOverride: WorkspaceState["modeOverride"],
+): Promise<WorkspaceConfig> {
+  const config = applyModeOverride(
+    await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml")),
+    modeOverride,
+  );
+  validateRestartTargets(names, config);
+  return config;
+}
+
 export async function restartServices(
   names: string[],
   workspaceDir: string,
   signal: AbortSignal,
+  deps = defaultRestartDeps,
 ): Promise<void> {
   const state = await requireRunningWorkspace(workspaceDir);
-  const config = applyModeOverride(
-    await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml")),
-    state.modeOverride,
-  );
-  validateRestartTargets(names, config);
+  const config = await loadRestartConfig(names, workspaceDir, state.modeOverride);
 
   const emit = createRestartEventHandler(workspaceDir);
-  const loaded = await loadNeededPlugins(names, config, workspaceDir, emit);
-  await assertCanRestart(state, workspaceDir, signal);
-  const ctx = {
+  const loaded = await untilInterrupted(
+    loadNeededPlugins(names, config, workspaceDir, emit),
+    signal,
+  );
+  const plannedServices = state.plannedServices ?? {};
+  const ctx: RestartContext = {
     ...loaded,
     workspaceDir,
-    registry: buildEndpointRegistry(config, state.plannedServices),
+    registry: buildEndpointRegistry(config, plannedServices),
+    plannedServices,
     pluginEnvVars: state.pluginEnvVars ?? {},
     compose: { projectName: state.projectName, fileArgs: state.fileArgs, cwd: workspaceDir },
     detached: true,
     signal,
     emit,
-    deps: { startService, executeHook },
+    deps,
+  };
+  // All of them first, so that a mistake in one is found before any other has restarted.
+  const plans = new Map<string, ServicePlan | undefined>();
+  for (const name of names) plans.set(name, await planRestart(name, ctx));
+  await assertCanRestart(state, workspaceDir, signal);
+
+  const current = new Map(hydrateHandles(state).map((handle) => [handle.serviceName, handle]));
+  const records = new Map(
+    names.map((name) => [name, createServiceRecord(workspaceDir, name, state.services[name])]),
+  );
+  for (const name of names) {
+    if (signal.aborted) throw new RestartError(`Restart interrupted before "${name}"`);
+    const record = records.get(name)!;
+    await restartAndRecord(name, current, { ctx, record, plan: plans.get(name) });
+  }
+}
+
+export type ServiceRecord = {
+  /** Points the state file at a new instance. Returns false, saving nothing, if it can't. */
+  save(handle: ServiceHandle): Promise<boolean>;
+  /** Takes out a process that has ended, whose pid something else could have later. */
+  forgetEnded(): Promise<void>;
+};
+
+/**
+ * What the state file holds for one service during a restart, starting from `saved`. If that has
+ * changed, or the file has gone, `lo1 down` or another `lo1 up` has run since, so nothing more is
+ * saved. Other services are left as they are at the time.
+ */
+export function createServiceRecord(
+  workspaceDir: string,
+  name: string,
+  saved: ServiceState | undefined,
+): ServiceRecord {
+  const replaceWith = async (next: ServiceState | undefined) => {
+    const latest = await readState(workspaceDir);
+    if (!latest || !isDeepStrictEqual(latest.services[name], saved)) return false;
+
+    const { [name]: _previous, ...others } = latest.services;
+    await writeState(
+      { ...latest, services: { ...others, ...(next && { [name]: next }) } },
+      workspaceDir,
+    );
+    saved = next;
+    return true;
   };
 
-  const current = hydrateHandles(state);
-  for (const name of names) {
-    const index = current.findIndex((h) => h.serviceName === name);
-    const handle = await restartService(name, current[index], ctx);
+  return {
+    save: (handle) => replaceWith(buildServiceState([handle])[name]),
+    forgetEnded: async () => {
+      const pid = saved?.runner === "process" ? saved.pid : undefined;
+      if (pid !== undefined && !isTreeAlive(pid)) await replaceWith(undefined);
+    },
+  };
+}
+
+/** For a new instance that can't be recorded, which nothing could stop later. */
+export function describeLostRun(name: string): RestartError {
+  return new RestartError(
+    `Another lo1 command changed this workspace while "${name}" was restarting, so its new ` +
+      `instance has been stopped`,
+  );
+}
+
+type RestartOptions = { ctx: RestartContext; record: ServiceRecord; plan?: ServicePlan };
+
+/** Restarts a service, keeping the state file and `current` pointing at its running instance. */
+async function restartAndRecord(
+  name: string,
+  current: Map<string, ServiceHandle>,
+  { ctx, record, plan }: RestartOptions,
+): Promise<void> {
+  const onStarted = async (handle: ServiceHandle) => {
+    if (!(await record.save(handle))) throw describeLostRun(name);
+    // A name given twice restarts the replacement, not the original again.
+    current.set(name, handle);
+  };
+
+  const finish = async (handle: ServiceHandle) => {
     handle.releaseLogs?.();
     handle.detach?.();
-    // A name given twice restarts the replacement, not the original again.
-    if (index === -1) current.push(handle);
-    else current[index] = handle;
+    // Again, because an init task has finished by now, and its pid could be reused.
+    const isRecorded = await record.save(handle);
+    // `lo1 down` can have read the state before this process was in it, and removed it since.
+    if (!isRecorded && handle.type === "process" && handle.running) {
+      await handle.stop();
+      throw describeLostRun(name);
+    }
+  };
 
-    const { [name]: _previous, ...others } = state.services;
-    state.services = { ...others, ...buildServiceState([handle]) };
-    await writeState(state, workspaceDir);
+  const previous = current.get(name);
+  try {
+    await restartService(name, previous, { ...ctx, onStarted }, plan);
+  } finally {
+    const latest = current.get(name);
+    if (latest && latest !== previous) await finish(latest);
+    else await record.forgetEnded();
   }
 }

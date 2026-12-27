@@ -12,6 +12,7 @@ import {
   composeUp as defaultComposeUp,
   composeWait as defaultComposeWait,
   composeLogs as defaultComposeLogs,
+  composeStop as defaultComposeStop,
   ComposeExecError,
 } from "../runner/compose";
 import { executeHook as defaultExecuteHook } from "../hooks/executor";
@@ -63,8 +64,13 @@ export type StartServiceOptions = {
   plugin?: PluginLifecycle;
   /** Host processes write straight to their log file so they can outlive lo1. */
   detached?: boolean;
-  /** Replace the service's existing container rather than reusing it (restarts). */
+  /**
+   * For a restart: replaces the service's existing container rather than reusing it, and once
+   * the new instance has started, leaves it running if a later step fails.
+   */
   recreate?: boolean;
+  /** Called when everything that comes before the service starts has succeeded. */
+  beforeStarting?: () => Promise<void>;
   signal?: AbortSignal;
   /** Called as soon as the service is running, before it's ready. */
   onStarted?: (handle: ServiceHandle) => Promise<void>;
@@ -77,6 +83,7 @@ export type StartServiceDeps = {
   composeUp: typeof defaultComposeUp;
   composeWait: typeof defaultComposeWait;
   composeLogs: typeof defaultComposeLogs;
+  composeStop: typeof defaultComposeStop;
   executeHook: typeof defaultExecuteHook;
   buildServiceEnv: typeof defaultBuildServiceEnv;
   waitForReady: typeof defaultWaitForReady;
@@ -88,6 +95,7 @@ const defaultDeps: StartServiceDeps = {
   composeUp: defaultComposeUp,
   composeWait: defaultComposeWait,
   composeLogs: defaultComposeLogs,
+  composeStop: defaultComposeStop,
   executeHook: defaultExecuteHook,
   buildServiceEnv: defaultBuildServiceEnv,
   waitForReady: defaultWaitForReady,
@@ -102,6 +110,10 @@ type Runner = "process" | "compose";
 type StartedRunner = {
   handle: ServiceHandle;
   exited?: Promise<number | null>;
+  /** Waits for containers to be running, or for an init task's to finish. */
+  waitForContainers?: () => Promise<void>;
+  /** Stops the containers, which the handle's `stop` leaves to `composeDown`. */
+  stopContainers?: () => Promise<void>;
 };
 
 export async function startService(
@@ -126,16 +138,24 @@ export async function startService(
 
   await userHooks.preStart();
   await plugin?.beforeStart();
+  await options.beforeStarting?.();
 
   const started = await startRunner(runner, { ...options, serviceConfig }, env, deps);
+  // The rest of the workspace is still up after a failed restart, so the service is left for
+  // the user to look into. Until `onStarted` has it, nothing else could stop it.
+  let canLeaveRunning = false;
   try {
     await options.onStarted?.(started.handle);
+    canLeaveRunning = options.recreate === true && !serviceConfig.initTask;
     await waitUntilReady(started, options, deps);
     await plugin?.prepare();
     await userHooks.postStart();
   } catch (err) {
-    // Nothing else has the handle yet, so nothing else could stop the service.
-    await started.handle.stop().catch(() => {});
+    if (!canLeaveRunning) {
+      // The rest of the workspace stays up after a restart, so no `composeDown` follows.
+      if (options.recreate) await started.stopContainers?.().catch(() => {});
+      await started.handle.stop().catch(() => {});
+    }
     throw err;
   }
   return started.handle;
@@ -179,20 +199,18 @@ function runsOwnContainer(service: ServiceConfig): boolean {
 
 /** How lo1 runs a service that no plugin planned. Throws if this version can't run it. */
 export function selectRunner(serviceName: string, serviceConfig: ServiceConfig): Runner {
-  const isBuiltin = BUILTIN_TYPES.has(serviceConfig.type);
-  if (isBuiltin && serviceConfig.mode === "dev") {
+  if (!BUILTIN_TYPES.has(serviceConfig.type)) {
+    throw new ServiceStartError(
+      `Service "${serviceName}" has type "${serviceConfig.type}", but no plugin planned what to run`,
+    );
+  }
+
+  if (serviceConfig.mode === "dev") {
     if (serviceConfig.command) return "process";
     throw new ServiceStartError(`Service "${serviceName}" is in dev mode but has no command`);
   }
 
   if (runsOwnContainer(serviceConfig)) return "compose";
-
-  if (!isBuiltin) {
-    throw new ServiceStartError(
-      `Service "${serviceName}" has type "${serviceConfig.type}", which a plugin provides. ` +
-        `This version of lo1 can't restart it on its own. Run lo1 up again instead`,
-    );
-  }
 
   throw new ServiceStartError(
     `Service "${serviceName}" (type: ${serviceConfig.type}, mode: ${serviceConfig.mode}) ` +
@@ -206,8 +224,9 @@ async function startRunner(
   env: Record<string, string>,
   deps: StartServiceDeps,
 ): Promise<StartedRunner> {
-  if (runner === "process") return startWithProcess(options, env, deps);
-  return { handle: await startWithCompose(options, deps) };
+  return runner === "process"
+    ? startWithProcess(options, env, deps)
+    : startWithCompose(options, deps);
 }
 
 async function waitUntilReady(
@@ -215,6 +234,7 @@ async function waitUntilReady(
   options: StartServiceOptions,
   deps: StartServiceDeps,
 ): Promise<void> {
+  await started.waitForContainers?.();
   if (options.serviceConfig.initTask) await waitForInitTask(started, options);
   else await waitForReadiness(options, deps);
 }
@@ -222,7 +242,7 @@ async function waitUntilReady(
 /**
  * An init task (a migration, a seed script) counts as started once it has
  * exited successfully, so services in later layers see its results.
- * Compose-run init tasks are waited on by composeWait instead.
+ * Compose-run init tasks are waited on by `waitForContainers` instead.
  */
 async function waitForInitTask(started: StartedRunner, options: StartServiceOptions) {
   if (!started.exited) return;
@@ -335,14 +355,14 @@ function longRunningContainers({ serviceName, serviceConfig, plugin }: StartServ
 
 /**
  * Starts a containerImage or compose-file service, or a plan's containers, in
- * the service's dependency layer. Waits until each container is running (healthy,
- * if it has a healthcheck) or, for an init task, until the main one has exited with
- * code 0.
+ * the service's dependency layer. `waitForContainers` then waits until each container is
+ * running (healthy, if it has a healthcheck) or, for an init task, until the main one has
+ * exited with code 0.
  */
 async function startWithCompose(
   options: StartServiceOptions,
   deps: StartServiceDeps,
-): Promise<ServiceHandle> {
+): Promise<StartedRunner> {
   const { serviceName, serviceConfig, compose, signal } = options;
   if (!compose) {
     throw new ServiceStartError(
@@ -351,9 +371,12 @@ async function startWithCompose(
   }
 
   const services = composeServiceNames(options);
+  const stopContainers = () => deps.composeStop({ ...compose, services });
   try {
     await composeUpWithHelpers(options, compose, deps);
   } catch (err) {
+    // Compose can have started some of them before it failed or was interrupted.
+    if (options.recreate && serviceConfig.initTask) await stopContainers().catch(() => {});
     throw describeComposeFailure(serviceName, err);
   }
 
@@ -366,26 +389,24 @@ async function startWithCompose(
     }),
   );
 
-  try {
-    await deps.composeWait({
-      ...compose,
-      services,
-      signal,
-      waitForExit: serviceConfig.initTask ? [serviceName] : [],
-      mustKeepRunning: longRunningContainers(options),
-    });
-  } catch (err) {
-    logs.kill();
-    throw err;
-  }
-
   return {
-    serviceName,
-    type: "compose",
-    running: true,
-    // Compose services are stopped by composeDown along with the infrastructure.
-    stop: async () => logs.kill(),
-    releaseLogs: () => logs.kill(),
+    handle: {
+      serviceName,
+      type: "compose",
+      running: true,
+      // Compose services are stopped by composeDown along with the infrastructure.
+      stop: async () => logs.kill(),
+      releaseLogs: () => logs.kill(),
+    },
+    waitForContainers: () =>
+      deps.composeWait({
+        ...compose,
+        services,
+        signal,
+        waitForExit: serviceConfig.initTask ? [serviceName] : [],
+        mustKeepRunning: longRunningContainers(options),
+      }),
+    stopContainers,
   };
 }
 

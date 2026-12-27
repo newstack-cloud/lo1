@@ -350,6 +350,8 @@ export async function runServicePreStop(ctx: ServicePreStopContext): Promise<voi
       onOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
     });
   } catch (err) {
+    // The interruption ended the hook, so it hasn't failed.
+    if (ctx.signal?.aborted) return debug("%s's preStop hook was interrupted", name);
     const message = err instanceof Error ? err.message : String(err);
     ctx.emit({ kind: "error", message: `preStop hook for "${name}" failed: ${message}` });
   }

@@ -1,4 +1,4 @@
-import type { ServiceConfig } from "@lo1/sdk";
+import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import { containerName, withHostPort, type ServicePlans } from "../compose/plan";
 
 /** A port that a container publishes. `container` is its name in Compose. */
@@ -13,9 +13,15 @@ export type PublishedPort = {
  * state file, so that later commands don't have to call the plugin again.
  */
 export type PlannedService =
-  | { kind: "process" }
+  | {
+      kind: "process";
+      /** The `port` in `lo1.yaml`, which the process listens on. */
+      port?: number;
+    }
   | {
       kind: "containers";
+      /** Every container's name in Compose, in order, whether or not it publishes a port. */
+      containers: string[];
       ports: Record<string, PublishedPort>;
     };
 
@@ -28,16 +34,25 @@ export type PlannedServices = Record<string, PlannedService>;
  */
 export type ServiceAddress = PublishedPort & { mode: "dev" | "container" };
 
-export function toPlannedServices(plans: ServicePlans): PlannedServices {
+export function toPlannedServices(
+  plans: ServicePlans,
+  services: WorkspaceConfig["services"],
+): PlannedServices {
   return Object.fromEntries(
     [...plans].map(([name, { run }]) => {
-      if (run.kind === "process") return [name, { kind: "process" }];
+      if (run.kind === "process") {
+        const { port } = services[name];
+        return [name, { kind: "process", ...(port !== undefined && { port }) }];
+      }
 
       const ports = Object.entries(run.ports ?? {}).map(([key, planned]) => {
         const container = containerName(name, planned.container ?? "main");
         return [key, { container, ...withHostPort(planned) }];
       });
-      return [name, { kind: "containers", ports: Object.fromEntries(ports) }];
+      const containers = Object.keys(run.containers)
+        .map((key) => containerName(name, key))
+        .sort();
+      return [name, { kind: "containers", containers, ports: Object.fromEntries(ports) }];
     }),
   );
 }
@@ -79,8 +94,10 @@ export function serviceAddress(
     return Object.hasOwn(plan.ports, "main") ? { ...plan.ports.main, mode } : undefined;
   }
 
-  if (!service.port) return undefined;
+  // A running process keeps the port it was planned with, whatever `lo1.yaml` has since.
+  const port = plan ? plan.port : service.port;
+  if (!port) return undefined;
   // A process listens on `port` directly; only a container's port is remapped.
-  const hostPort = mode === "container" ? (service.hostPort ?? service.port) : service.port;
-  return { container: name, port: service.port, hostPort, mode };
+  const hostPort = mode === "container" ? (service.hostPort ?? port) : port;
+  return { container: name, port, hostPort, mode };
 }
