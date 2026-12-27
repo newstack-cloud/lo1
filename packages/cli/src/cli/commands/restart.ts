@@ -16,6 +16,7 @@ import { readState, writeState } from "../../orchestrator/state";
 import { hydrateHandles } from "../../orchestrator/stop";
 import { withWorkspaceLock } from "../../orchestrator/lock";
 import type { OrchestratorEvent, WorkspaceState } from "../../orchestrator/types";
+import { reportStrayFailures } from "../stray-failures";
 
 export class RestartError extends Lo1Error {
   constructor(message: string, code = "RestartError") {
@@ -83,6 +84,7 @@ export const restartCommand = new Command("restart")
     const workspaceDir = process.cwd();
     const controller = new AbortController();
     process.on("SIGINT", () => controller.abort());
+    reportStrayFailures(createRestartEventHandler(workspaceDir));
 
     // Held from reading the state to writing it, so concurrent restarts
     // can't overwrite each other's process ids.

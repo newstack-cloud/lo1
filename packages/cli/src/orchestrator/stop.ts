@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import type { WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 import { loadWorkspaceConfig } from "../config/loader";
-import type { PlannedServices } from "../discovery/ports";
+import { findPlannedService, type PlannedServices } from "../discovery/ports";
 import {
   buildEndpointRegistry,
   buildServiceEnv,
@@ -19,6 +19,7 @@ import {
   removeState as defaultRemoveState,
   writeState,
 } from "./state";
+import { loadPlannedEnv } from "./load";
 import type { ServiceHandle } from "./service";
 import type {
   OrchestratorDeps,
@@ -38,6 +39,8 @@ export type StopDeps = Pick<
 > & {
   exec?: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
   removeNetwork: (projectName: string, networkKey: string) => Promise<void>;
+  /** How long to wait for a plugin to say what a process's variables were. */
+  planTimeoutMs: number;
 };
 
 function createDefaultStopDeps(): StopDeps {
@@ -49,6 +52,7 @@ function createDefaultStopDeps(): StopDeps {
     removeState: defaultRemoveState,
     exec: defaultExec,
     removeNetwork: (project, key) => removeComposeNetwork(project, key),
+    planTimeoutMs: 10_000,
   };
 }
 
@@ -154,10 +158,60 @@ export async function stopHostProcesses(
   await writeState({ ...latest, services: Object.fromEntries(remaining) }, workspaceDir);
 }
 
-type StopServicesContext = Omit<ServicePreStopContext, "handle" | "config" | "registry"> & {
+type StopServicesContext = Omit<
+  ServicePreStopContext,
+  "handle" | "config" | "registry" | "plannedEnv"
+> & {
   config: WorkspaceConfig | null;
   plannedServices?: PlannedServices;
+  planTimeoutMs: number;
 };
+
+/** A plugin's own code may never finish, which mustn't keep services from being stopped. */
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    const message = `the plugin took longer than ${timeoutMs / 1000}s`;
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * What a plugin's plan set for a service's process, for its preStop hook. Only the lo1 that
+ * started it has that in memory. It can hold passwords, so it isn't in the state file, and
+ * any other lo1 has to ask the plugin again.
+ */
+async function findPlannedEnv(
+  { serviceName, plannedEnv }: ServiceHandle,
+  {
+    config,
+    plannedServices = {},
+    workspaceDir,
+    planTimeoutMs,
+    emit,
+  }: StopServicesContext & { config: WorkspaceConfig },
+): Promise<Record<string, string> | undefined> {
+  const hasHook = Boolean(config.services[serviceName]?.hooks?.preStop);
+  const isPlannedProcess = findPlannedService(plannedServices, serviceName)?.kind === "process";
+  if (plannedEnv || !hasHook || !isPlannedProcess) return plannedEnv;
+
+  try {
+    const planned = loadPlannedEnv(serviceName, config, workspaceDir, emit);
+    return await withTimeout(planned, planTimeoutMs);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emit({
+      kind: "error",
+      message: `The preStop hook of "${serviceName}" runs without its plugin's variables: ${message}`,
+    });
+    return undefined;
+  }
+}
 
 /** Stops each service, running its preStop hook first while it is still running. */
 async function stopServiceHandles(
@@ -174,7 +228,8 @@ async function stopServiceHandles(
     if (handle.type === "process" && !handle.running) continue;
     ctx.emit({ kind: "service", service: handle.serviceName, status: "stopping" });
     if (config && registry && handle.running) {
-      await runServicePreStop({ ...ctx, handle, config, registry });
+      const plannedEnv = await findPlannedEnv(handle, { ...ctx, config });
+      await runServicePreStop({ ...ctx, handle, config, registry, plannedEnv });
     }
     await handle.stop();
     ctx.emit({ kind: "service", service: handle.serviceName, status: "stopped" });
@@ -204,6 +259,7 @@ export async function stopWorkspace(
     plannedServices: state?.plannedServices,
     pluginEnvVars: state?.pluginEnvVars ?? {},
     executeHook: deps.executeHook,
+    planTimeoutMs: deps.planTimeoutMs,
     emit,
     signal: options.signal,
   };
@@ -264,6 +320,8 @@ export type ServicePreStopContext = {
   registry: EndpointRegistry;
   /** The plugin variables the service was started with, as its other hooks get them. */
   pluginEnvVars?: Record<string, string>;
+  /** What a plugin's plan set for the process. The service's own `env` wins. */
+  plannedEnv?: Record<string, string>;
   executeHook: OrchestratorDeps["executeHook"];
   emit: (event: OrchestratorEvent) => void;
   signal?: AbortSignal;
@@ -275,9 +333,10 @@ export type ServicePreStopContext = {
  */
 export async function runServicePreStop(ctx: ServicePreStopContext): Promise<void> {
   const name = ctx.handle.serviceName;
-  const service = ctx.config.services[name];
-  const command = service?.hooks?.preStop;
+  const declared = ctx.config.services[name];
+  const command = declared?.hooks?.preStop;
   if (!command) return;
+  const service = { ...declared, env: { ...ctx.plannedEnv, ...declared.env } };
 
   const consumerMode = ctx.handle.type === "process" ? "host" : "container";
   const pluginEnvVars = ctx.pluginEnvVars ?? {};

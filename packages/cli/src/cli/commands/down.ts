@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { stopWorkspace } from "../../orchestrator/stop";
 import { createEventFormatter } from "../../output/format";
 import type { OrchestratorEvent } from "../../orchestrator/types";
+import { reportStrayFailures } from "../stray-failures";
 
 export const downCommand = new Command("down")
   .description("Stop all services and infrastructure")
@@ -12,6 +13,8 @@ export const downCommand = new Command("down")
       const msg = formatEvent(event);
       if (msg) process.stdout.write(msg.trimEnd() + "\n");
     };
+
+    reportStrayFailures(onEvent);
 
     await stopWorkspace({
       workspaceDir: process.cwd(),

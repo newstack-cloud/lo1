@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { Lo1Error } from "../errors";
+import { flushLogs } from "../logs/writer";
 import { loadWorkspaceEnv } from "../config/env";
 import { version } from "../../package.json";
 import { initCommand } from "./commands/init";
@@ -45,8 +46,9 @@ export function formatErrorForOutput(err: unknown, json: boolean): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Exits once all output is written: `process.exit()` alone can cut off what's piped. */
-function exitAfterOutput(): void {
+/** Exits once all output and logs are written: `process.exit()` alone can cut off what's piped. */
+export async function exitAfterOutput(): Promise<void> {
+  await flushLogs();
   // An empty write's callback runs after everything written before it.
   process.stdout.write("", () => {
     process.stderr.write("", () => process.exit());
@@ -66,12 +68,12 @@ if (import.meta.main) {
     process.exitCode = 1;
   }
 
-  // These load plugins only to read their plans, and one could leave a timer running.
-  if (["hosts", "doctor"].includes(program.args[0])) {
-    exitAfterOutput();
+  // A plugin that these load could leave a timer running. Services they started carry on.
+  if (["hosts", "doctor", "restart", "down"].includes(program.args[0])) {
+    void exitAfterOutput();
   }
 
   // `up` has finished, but a plugin could have left a timer or a connection open, which would
   // keep lo1 running. `unref` lets lo1 exit sooner when nothing else does.
-  if (program.args[0] === "up") setTimeout(exitAfterOutput, 1000).unref();
+  if (program.args[0] === "up") setTimeout(() => void exitAfterOutput(), 1000).unref();
 }
