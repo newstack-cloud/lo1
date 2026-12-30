@@ -71,16 +71,21 @@ describe("createServiceRecord", () => {
   });
   afterEach(() => rm(dir, { recursive: true, force: true }));
 
-  const writeServices = (services: WorkspaceState["services"]) =>
-    writeState(
-      { workspaceName: "shop", projectName: "lo1-shop", fileArgs: [], workspaceDir: dir, services },
-      dir,
-    );
+  const stateWith = (services: WorkspaceState["services"], runId = "this-run"): WorkspaceState => ({
+    runId,
+    workspaceName: "shop",
+    projectName: "lo1-shop",
+    fileArgs: [],
+    workspaceDir: dir,
+    services,
+  });
+  const writeServices = (services: WorkspaceState["services"], runId?: string) =>
+    writeState(stateWith(services, runId), dir);
 
   it("should save the new process and leave the other services as they are now", async () => {
     await writeServices({ api: previous, web: { runner: "process", pid: 200 } });
 
-    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(true);
+    expect(await createServiceRecord(dir, "api", stateWith({ api: previous })).save(handle)).toBe(true);
 
     expect((await readState(dir))?.services).toEqual({
       api: { runner: "process", pid: 300 },
@@ -89,7 +94,7 @@ describe("createServiceRecord", () => {
   });
 
   it("should save nothing once lo1 down has removed the state", async () => {
-    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(false);
+    expect(await createServiceRecord(dir, "api", stateWith({ api: previous })).save(handle)).toBe(false);
 
     expect(await readState(dir)).toBeNull();
   });
@@ -98,7 +103,16 @@ describe("createServiceRecord", () => {
     const services = { api: { runner: "process" as const, pid: 999 } };
     await writeServices(services);
 
-    expect(await createServiceRecord(dir, "api", previous).save(handle)).toBe(false);
+    expect(await createServiceRecord(dir, "api", stateWith({ api: previous })).save(handle)).toBe(false);
+
+    expect((await readState(dir))?.services).toEqual(services);
+  });
+
+  it("should save nothing in a newer run whose record looks the same, as containers' do", async () => {
+    const services = { api: { runner: "compose" as const } };
+    await writeServices(services, "newer-run");
+
+    expect(await createServiceRecord(dir, "api", stateWith(services)).save(handle)).toBe(false);
 
     expect((await readState(dir))?.services).toEqual(services);
   });
@@ -112,7 +126,7 @@ describe("createServiceRecord", () => {
         return checks++ === 0;
       },
     };
-    const record = createServiceRecord(dir, "api", undefined);
+    const record = createServiceRecord(dir, "api", stateWith({}));
 
     await record.save(finishing);
     expect(await record.save(finishing)).toBe(true);
@@ -127,7 +141,7 @@ describe("createServiceRecord", () => {
     const running: ServiceState = { runner: "process", pid };
     await writeServices({ api: running, web: previous });
 
-    await createServiceRecord(dir, "api", running).forgetEnded();
+    await createServiceRecord(dir, "api", stateWith({ api: running })).forgetEnded();
 
     const expected: WorkspaceState["services"] = isKept ? { api: running, web: previous } : { web: previous };
     expect((await readState(dir))?.services).toEqual(expected);

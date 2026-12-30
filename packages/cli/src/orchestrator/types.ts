@@ -101,6 +101,8 @@ export type StartOptions = {
   modeOverride?: "dev" | "container";
   /** Start host processes so they keep running after lo1 exits. */
   detached?: boolean;
+  /** Says which `lo1 up` the workspace's state belongs to. */
+  runId?: string;
   signal?: AbortSignal;
   onEvent?: (event: OrchestratorEvent) => void;
   /**
@@ -164,6 +166,8 @@ export type ServiceState = {
 };
 
 export type WorkspaceState = {
+  /** The `lo1 up` that this belongs to. Missing when lo1 0.5 or earlier started it. */
+  runId?: string;
   workspaceName: string;
   projectName: string;
   fileArgs: string[];

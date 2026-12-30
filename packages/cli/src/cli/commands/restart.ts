@@ -142,7 +142,7 @@ export async function restartServices(
 
   const current = new Map(hydrateHandles(state).map((handle) => [handle.serviceName, handle]));
   const records = new Map(
-    names.map((name) => [name, createServiceRecord(workspaceDir, name, state.services[name])]),
+    names.map((name) => [name, createServiceRecord(workspaceDir, name, state)]),
   );
   for (const name of names) {
     if (signal.aborted) throw new RestartError(`Restart interrupted before "${name}"`);
@@ -159,18 +159,20 @@ export type ServiceRecord = {
 };
 
 /**
- * What the state file holds for one service during a restart, starting from `saved`. If that has
+ * What the state file holds for one service during a restart, starting from `state`. If that has
  * changed, or the file has gone, `lo1 down` or another `lo1 up` has run since, so nothing more is
  * saved. Other services are left as they are at the time.
  */
 export function createServiceRecord(
   workspaceDir: string,
   name: string,
-  saved: ServiceState | undefined,
+  { runId, services }: WorkspaceState,
 ): ServiceRecord {
+  let saved: ServiceState | undefined = services[name];
   const replaceWith = async (next: ServiceState | undefined) => {
     const latest = await readState(workspaceDir);
-    if (!latest || !isDeepStrictEqual(latest.services[name], saved)) return false;
+    if (!latest || latest.runId !== runId) return false;
+    if (!isDeepStrictEqual(latest.services[name], saved)) return false;
 
     const { [name]: _previous, ...others } = latest.services;
     await writeState(
