@@ -30,7 +30,7 @@ Commands are in [CONTRIBUTING.md](CONTRIBUTING.md); all run from the root across
 - **Build first:** the CLI and plugin import `@lo1/sdk` from its `dist/`, so run
   `bun run build` after changing the SDK, before CLI tests or typecheck see it. The build also
   regenerates the SDK's JSON Schema (`bun run --filter @lo1/sdk build:schema` alone); commit it
-  with a schema change, since CI doesn't check it's fresh.
+  with a schema change; CI fails if it's stale.
 - **Tests:** `bun test` (or `bun --filter @lo1/sdk test`). Docker, git and the trust-store
   commands are mocked; some tests spawn short-lived shell processes, bind a loopback port and
   use temp directories, and none touch docker, the hosts file or the network.
@@ -44,9 +44,9 @@ Commands are in [CONTRIBUTING.md](CONTRIBUTING.md); all run from the root across
   - With `git config core.hooksPath .githooks`, pre-commit runs lint and `format:check` when
     staged changes touch `packages/` or `plugins/`, and commit-msg runs commitlint.
   - CI (`ci.yml`) runs format, `bun audit --audit-level high --ignore GHSA-fc5q-39xc-vjpf`,
-    lint, build, typecheck, `test:coverage` and SonarCloud on pull requests and pushes to
-    `main`. `codeql.yml` runs CodeQL on the same triggers and weekly; `security.yml` runs
-    actionlint on pull requests.
+    lint, build, a stale-schema check, typecheck, `test:coverage` and SonarCloud on pull
+    requests and pushes to `main`. `codeql.yml` runs CodeQL on the same triggers and weekly;
+    `security.yml` runs actionlint on pull requests.
 
 ## Running locally
 

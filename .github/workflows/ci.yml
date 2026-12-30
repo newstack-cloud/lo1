@@ -41,6 +41,10 @@ jobs:
 
       - run: bun run build
 
+      # The build regenerates the JSON Schema, and a Zod update can change it.
+      - name: Check the committed JSON Schema is up to date
+        run: git diff --exit-code -- packages/sdk/schemas
+
       - run: bun run typecheck
 
       - name: Run tests with coverage thresholds
