@@ -1,4 +1,4 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { load as parseYaml, dump as toYaml } from "js-yaml";
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -550,6 +550,154 @@ describe("preprocessServiceComposeFiles", () => {
     ]);
     expect(doc.services.web.env_file).toEqual([join(webDir, ".env"), "/etc/lo1/shared.env"]);
     await rm(dir, { recursive: true, force: true });
+  });
+
+  it("leaves a mount that starts with ~ or a variable for Compose to expand", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+    const volumes = ["~/.aws:/root/.aws:ro", "$HOME/.aws:/root/.aws", "${HOME}/.aws:/root/.aws"];
+    await writeFile(join(dir, "compose.yaml"), toYaml({ services: { web: { volumes } } }));
+    const config = makeConfig({ web: { path: dir, mode: "container", compose: "compose.yaml" } });
+
+    await preprocessServiceComposeFiles(config, dir);
+
+    const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+    expect(doc.services.web.volumes).toEqual(volumes);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("resolves the source of long-form bind mounts against the service directory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+    const webDir = join(dir, "web");
+    await mkdir(webDir);
+    const bind = (source: string) => ({
+      type: "bind",
+      source,
+      target: "/app/src",
+      read_only: true,
+    });
+    const unchanged = [
+      bind("/etc/lo1"),
+      bind("C:\\proj\\src"),
+      bind("~/.aws"),
+      bind("${HOME}/.aws"),
+      { type: "volume", source: "node_modules_cache", target: "/app/node_modules" },
+      { type: "tmpfs", target: "/app/tmp" },
+    ];
+    // Compose takes a bind mount's source as a path even without the "./".
+    const volumes = [bind("./src"), bind("src"), bind("../shared"), ...unchanged];
+    await writeFile(join(webDir, "compose.yaml"), toYaml({ services: { web: { volumes } } }));
+    const config = makeConfig({
+      web: { path: webDir, mode: "container", compose: "compose.yaml" },
+    });
+
+    await preprocessServiceComposeFiles(config, dir);
+
+    const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+    expect(doc.services.web.volumes).toEqual([
+      bind(join(webDir, "src")),
+      bind(join(webDir, "src")),
+      bind(join(dir, "shared")),
+      ...unchanged,
+    ]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  describe("paths that start with a variable", () => {
+    const variables = {
+      LO1_TEST_RELATIVE: "./code",
+      LO1_TEST_BARE: "code",
+      LO1_TEST_ABSOLUTE: "/srv/code",
+      LO1_TEST_WINDOWS: "C:\\Users\\me",
+      LO1_TEST_HOME: "~/code",
+      LO1_TEST_EMPTY: "",
+    };
+    let dir: string;
+    let webDir: string;
+
+    beforeEach(async () => {
+      Object.assign(process.env, variables);
+      delete process.env.LO1_TEST_UNSET;
+      dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+      webDir = join(dir, "web");
+      await mkdir(webDir);
+    });
+
+    afterEach(async () => {
+      for (const name of Object.keys(variables)) delete process.env[name];
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    async function preprocess(service: Record<string, unknown>) {
+      await writeFile(join(webDir, "compose.yaml"), toYaml({ services: { web: service } }));
+      const config = makeConfig({
+        web: { path: webDir, mode: "container", compose: "compose.yaml" },
+      });
+      await preprocessServiceComposeFiles(config, dir);
+      const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+      return doc.services.web;
+    }
+
+    it.each([
+      "$LO1_TEST_RELATIVE",
+      "${LO1_TEST_RELATIVE}/app",
+      "${LO1_TEST_BARE}/app",
+      "${LO1_TEST_RELATIVE:?set this}",
+      "${LO1_TEST_UNSET-./src}",
+      "${LO1_TEST_UNSET:-../shared}",
+      "${LO1_TEST_EMPTY:-./src}",
+      "./src/${LO1_TEST_UNSET:-app}",
+      "${LO1_TEST_UNSET:-${LO1_TEST_UNSET:-./src}}",
+      "${LO1_TEST_UNSET:-${LO1_TEST_UNSET:-${LO1_TEST_UNSET:-./src}}}/app",
+      "${LO1_TEST_UNSET:-$LO1_TEST_RELATIVE}",
+      "${LO1_TEST_RELATIVE:-${LO1_TEST_ABSOLUTE}}",
+      "${LO1_TEST_ABSOLUTE:+./src}",
+      "${LO1_TEST_UNSET:+/srv}./src",
+      "${LO1_TEST_EMPTY}${LO1_TEST_RELATIVE}",
+      "$$code/app",
+    ])("finds %s in the service's folder and leaves the variable in it", async (path) => {
+      const web = await preprocess({
+        volumes: [`${path}:/app:ro`, { type: "bind", source: path, target: "/data" }],
+      });
+
+      const inServiceDir = `${webDir}/${path}`;
+      expect(web.volumes).toEqual([
+        `${inServiceDir}:/app:ro`,
+        { type: "bind", source: inServiceDir, target: "/data" },
+      ]);
+    });
+
+    it.each([
+      "${LO1_TEST_ABSOLUTE}/app",
+      "${LO1_TEST_WINDOWS}/.aws",
+      "${LO1_TEST_WINDOWS}\\.aws",
+      "${LO1_TEST_HOME}/app",
+      "${LO1_TEST_UNSET:-/srv/code}",
+      "${LO1_TEST_UNSET:-$LO1_TEST_ABSOLUTE}",
+      "${LO1_TEST_UNSET:-${LO1_TEST_UNSET:-${LO1_TEST_UNSET:-/srv/code}}}",
+      "${LO1_TEST_EMPTY-./src}/app",
+      "${LO1_TEST_RELATIVE:+/srv/code}",
+    ])("leaves %s as it is", async (path) => {
+      const service = {
+        volumes: [`${path}:/app:ro`, { type: "bind", source: path, target: "/data" }],
+      };
+
+      const web = await preprocess(service);
+
+      expect(web.volumes).toEqual(service.volumes);
+    });
+
+    it("leaves a variable that holds a volume's name", async () => {
+      const volumes = [
+        "${LO1_TEST_BARE}:/data",
+        "${LO1_TEST_UNSET:-cache}:/cache",
+        "${LO1_TEST_BARE:-${LO1_TEST_UNSET:-./src}/app}:/nested",
+      ];
+      const web = await preprocess({
+        volumes,
+      });
+
+      expect(web.volumes).toEqual(volumes);
+    });
   });
 
   it("adds lo1's variables to a list-form environment without overriding the file's", async () => {
