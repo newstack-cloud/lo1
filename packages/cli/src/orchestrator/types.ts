@@ -113,6 +113,11 @@ export type StartOptions = {
    * that fails before this leaves that run as it was.
    */
   onLoaded?: () => void;
+  /**
+   * Called with each service that has become ready. If the start then fails, these are left
+   * running for the caller to stop, so that their preStop hooks run.
+   */
+  onServiceReady?: (handle: ServiceHandle) => void;
 };
 
 export type PhaseTiming = { name: string; ms: number };

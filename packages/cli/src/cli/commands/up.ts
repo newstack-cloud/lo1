@@ -312,6 +312,7 @@ export const upCommand = new Command("up")
     let result: Awaited<ReturnType<typeof startWorkspace>> | undefined;
     let startupError: unknown;
     let loaded = false;
+    const ready: ServiceHandle[] = [];
     try {
       result = await startWorkspace({
         workspaceDir,
@@ -324,6 +325,7 @@ export const upCommand = new Command("up")
         onLoaded: () => {
           loaded = true;
         },
+        onServiceReady: (handle) => ready.push(handle),
       });
 
       logOnly = true;
@@ -352,7 +354,7 @@ export const upCommand = new Command("up")
     await teardown({
       workspaceDir,
       loaded,
-      handles: result?.handles,
+      handles: result?.handles ?? ready,
       logsHandle: result?.logsHandle,
       skipTeardown,
       clean,
