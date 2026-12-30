@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
+import { retry } from "../retry";
 
 const debug = createLog("proxy");
 
@@ -121,19 +122,19 @@ export async function trustCaddyCa(
 }
 
 async function extractCaCert(containerName: string, deps: TlsDeps): Promise<string> {
-  for (let attempt = 1; attempt <= deps.maxCertRetries; attempt++) {
-    try {
-      const { stdout } = await deps.exec("docker", ["exec", containerName, "cat", CA_CERT_PATH]);
-      return stdout;
-    } catch {
-      if (attempt === deps.maxCertRetries) break;
-      await new Promise((r) => setTimeout(r, deps.certRetryIntervalMs));
-    }
+  const readCert = () => deps.exec("docker", ["exec", containerName, "cat", CA_CERT_PATH]);
+  try {
+    const { stdout } = await retry(readCert, {
+      attempts: deps.maxCertRetries,
+      delayMs: deps.certRetryIntervalMs,
+    });
+    return stdout;
+  } catch {
+    throw new TlsError(
+      `Failed to extract Caddy CA certificate after ${deps.maxCertRetries} attempts. ` +
+        `Is the proxy container "${containerName}" running?`,
+    );
   }
-  throw new TlsError(
-    `Failed to extract Caddy CA certificate after ${deps.maxCertRetries} attempts. ` +
-      `Is the proxy container "${containerName}" running?`,
-  );
 }
 
 async function installOnHost(certPath: string, deps: TlsDeps): Promise<void> {

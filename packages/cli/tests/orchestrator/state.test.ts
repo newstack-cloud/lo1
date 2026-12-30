@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeState, readState, removeState } from "../../src/orchestrator/state";
@@ -60,6 +60,19 @@ describe("state", () => {
   });
 
   describe("readState", () => {
+    // Stands in for Windows, where a file can't be read at the moment it's being replaced.
+    it("should try again when the file can't be read for a moment", async () => {
+      await writeState(sampleState, dir);
+      const file = join(dir, ".lo1", "state.json");
+      await chmod(file, 0o000);
+
+      const reading = readState(dir);
+      await Bun.sleep(10);
+      await chmod(file, 0o600);
+
+      expect(await reading).toEqual(sampleState);
+    });
+
     it("should return parsed state when file exists", async () => {
       await writeState(sampleState, dir);
 

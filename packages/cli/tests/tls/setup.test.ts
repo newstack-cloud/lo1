@@ -127,6 +127,16 @@ describe("trustCaddyCa", () => {
     expect(writeCalls[1][1]).toBe(FAKE_HASH);
   });
 
+  it("should try again when the cert isn't there yet", async () => {
+    const exec = mock(() => Promise.resolve({ stdout: FAKE_CERT, stderr: "" }));
+    exec.mockImplementationOnce(() => Promise.reject(new Error("No such file or directory")));
+    const deps = makeDeps({ exec, maxCertRetries: 2 });
+
+    await trustCaddyCa("lo1-proxy", "/workspace", deps);
+
+    expect(deps.writeFile).toHaveBeenCalledWith("/workspace/.lo1/caddy-root.crt", FAKE_CERT);
+  });
+
   it("should throw TlsError when cert extraction fails", async () => {
     const deps = makeDeps({
       exec: mock(() => Promise.reject(new Error("container not running"))),
