@@ -131,15 +131,16 @@ export async function startService(
   debug("startService: name=%s mode=%s runner=%s", serviceName, serviceConfig.mode, runner);
 
   const plannedEnv = processEnvOf(plugin);
+  const missing: string[] = [];
   const env = deps.buildServiceEnv(
     serviceName,
     serviceConfig,
     options.config,
     options.registry,
     runner === "process" ? "host" : "container",
-    { plannedEnv },
+    { plannedEnv, onLeftOut: (variable) => missing.push(variable) },
   );
-  const variables = { env, omit: findLeftOut(env, serviceConfig, plannedEnv) };
+  const variables = { env, omit: findLeftOut(env, missing) };
 
   const userHooks = createUserHooks(serviceConfig, variables, options, deps);
 

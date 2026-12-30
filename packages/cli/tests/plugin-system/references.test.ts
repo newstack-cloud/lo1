@@ -1167,7 +1167,10 @@ describe("references to a service that's switched off", () => {
   });
 });
 
-describe.skip("variables a plugin sets for dependents (skipped until lo1 runs plugin services and passes them on)", () => {
+describe("variables a plugin sets for dependents", () => {
+  const messages = () =>
+    workspace.events.flatMap((event) => (event.kind === "error" ? [event.message] : []));
+
   it("should set them for dependents only, with addresses that work where each runs", async () => {
     workspace = await createWorkspace({
       plugin: setsDatabaseUrl,
@@ -1261,5 +1264,187 @@ describe.skip("variables a plugin sets for dependents (skipped until lo1 runs pl
 
     expect(workspace.processes.api.env.DATABASE_URL).toContain("hunter2");
     expect(await workspace.read(".lo1/state.json")).not.toContain("hunter2");
+  });
+
+  it("should let the dependent's own env, then its plan, win", async () => {
+    const set = (value: string) => ({ OWN: value, PLANNED: value, GIVEN: value });
+    workspace = await createWorkspace({
+      plugin: {
+        plan: (service) => {
+          const plan = fixturePlan(service) as ServicePlan & { run: ContainerRun };
+          if (service.name === "db") return { ...plan, dependentEnv: () => set("dependency") };
+          const { GIVEN: _, ...environment } = set("plan");
+          const main = { ...plan.run.containers.main, environment };
+          return { ...plan, run: { ...plan.run, containers: { main } } };
+        },
+      },
+      services: { db, search: { ...search, env: { OWN: "own" } } },
+    });
+
+    await workspace.up();
+
+    const { services } = await workspace.composeFile();
+    expect(services.search.environment).toMatchObject({
+      OWN: "own",
+      PLANNED: "plan",
+      GIVEN: "dependency",
+    });
+  });
+
+  it("should accept dependencies that disagree on what the dependent's plan sets", async () => {
+    workspace = await createWorkspace({
+      plugin: {
+        plan: (service) => {
+          const plan = fixturePlan(service) as ServicePlan & { run: ContainerRun };
+          if (service.name !== "search") {
+            return { ...plan, dependentEnv: () => ({ PASSWORD: service.name }) };
+          }
+          const main = { ...plan.run.containers.main, environment: { PASSWORD: "plan" } };
+          return { ...plan, run: { ...plan.run, containers: { main } } };
+        },
+      },
+      services: {
+        orders: db,
+        users: { ...search, hostPort: 5434, dependsOn: [] },
+        search: { ...search, dependsOn: ["orders", "users"], hooks: { preStart: "./setup.sh" } },
+      },
+    });
+
+    const started = await workspace.up();
+    await workspace.restart("search", started);
+
+    expect((await workspace.composeFile()).services.search.environment.PASSWORD).toBe("plan");
+    // A hook runs on the host, where it doesn't get what the plan sets in the container.
+    expect(workspace.hookEnv["search:preStart"]).not.toHaveProperty("PASSWORD");
+  });
+
+  it("should not stand in, nor should lo1's own, for a plan's variable with no value", async () => {
+    workspace = await createWorkspace({
+      plugin: {
+        plan: (service) => {
+          const plan = fixturePlan(service) as ServicePlan & { run: ContainerRun };
+          if (service.name === "db") return { ...plan, dependentEnv: () => ({ CACHE: "from db" }) };
+          const main = {
+            ...plan.run.containers.main,
+            environment: { CACHE: "${{ cache.url }}", LO1_SERVICE_DB_URL: "${{ cache.url }}" },
+          };
+          return { ...plan, run: { ...plan.run, containers: { main } } };
+        },
+      },
+      services: { db, search, cache: { ...api, dependsOn: [], mode: "skip" } },
+    });
+
+    await workspace.up();
+
+    const { services } = await workspace.composeFile();
+    expect(services.search.environment).not.toHaveProperty("CACHE");
+    expect(services.search.environment).not.toHaveProperty("LO1_SERVICE_DB_URL");
+    expect(messages()).toEqual([
+      'search starts without CACHE, since "cache" is skipped',
+      'search starts without LO1_SERVICE_DB_URL, since "cache" is skipped',
+    ]);
+  });
+
+  it("should leave out one that has no value, and say so", async () => {
+    workspace = await createWorkspace({
+      plugin: setsForDependents((from) => ({
+        CACHE: from.resolve("${{ cache.url }}"),
+        DB: from.resolve("${{ db.port }}"),
+      })),
+      services: { db, api, cache: { ...api, dependsOn: [], mode: "skip" } },
+    });
+
+    await workspace.up();
+
+    expect(workspace.processes.api.env).not.toHaveProperty("CACHE");
+    expect(workspace.processes.api.env.DB).toBe("54329");
+    expect(messages()).toEqual(['api starts without CACHE, since "db" gives it no value']);
+  });
+
+  it.each([
+    ["first", ["orders", "users"]],
+    ["last", ["users", "orders"]],
+  ])("should use the value of another dependency when the %s has none", async (_case, dependsOn) => {
+    workspace = await createWorkspace({
+      plugin: {
+        plan: (service) => ({
+          ...fixturePlan(service),
+          dependentEnv: () => ({ REGION: service.name === "users" ? "eu" : undefined }),
+        }),
+      },
+      services: { orders: db, users: { ...search, dependsOn: [] }, api: { ...api, dependsOn } },
+    });
+
+    await workspace.up();
+
+    expect(workspace.processes.api.env.REGION).toBe("eu");
+    expect(messages()).toEqual([]);
+  });
+
+  it("should accept dependencies that disagree on what a service's own env sets", async () => {
+    workspace = await createWorkspace({
+      plugin: setsDatabaseUrl,
+      services: {
+        orders: db,
+        users: { ...search, dependsOn: [] },
+        api: { ...api, dependsOn: ["orders", "users"], env: { DATABASE_URL: "mine" } },
+      },
+    });
+
+    await workspace.up();
+
+    expect(workspace.processes.api.env.DATABASE_URL).toBe("mine");
+  });
+
+  it("should not show the values that two dependencies disagree on", async () => {
+    workspace = await createWorkspace({
+      plugin: {
+        plan: (service) => ({
+          ...fixturePlan(service),
+          dependentEnv: () => ({ PASSWORD: `hunter-${service.name}` }),
+        }),
+      },
+      services: {
+        orders: db,
+        users: { ...search, dependsOn: [] },
+        api: { ...api, dependsOn: ["orders", "users"] },
+      },
+    });
+
+    const message = await workspace.up().then(String, String);
+
+    expect(message).toContain("PASSWORD of api");
+    expect(message).not.toContain("hunter");
+  });
+
+  it("should not ask for those of a skipped dependency", async () => {
+    workspace = await createWorkspace({
+      plugin: setsDatabaseUrl,
+      services: { db: { ...db, mode: "skip" }, api },
+    });
+
+    await workspace.up();
+
+    expect(workspace.processes.api.env).not.toHaveProperty("DATABASE_URL");
+  });
+
+  it.each<[string, () => unknown, string]>([
+    ["throws", () => { throw new Error("no password set"); }, "no password set"],
+    ["is async", async () => ({}), "can't be async"],
+    ["gives a number", () => ({ PORT: 5432 }), '"PORT" in dependentEnv has to be a string'],
+    ["gives a name with a space", () => ({ "DB URL": "x" }), "can't be a variable's name"],
+    ["gives one of lo1's names", () => ({ LO1_SERVICE_API_URL: "x" }), "can't set LO1_SERVICE_API_URL"],
+    ["gives one in lower case", () => ({ lo1_service_api_url: "x" }), "can't set lo1_service_api_url"],
+  ])("should refuse a dependentEnv that %s before starting anything", async (_case, given, reason) => {
+    workspace = await createWorkspace({
+      plugin: setsForDependents(given as NonNullable<ServicePlan["dependentEnv"]>),
+      services: { db },
+    });
+
+    await expect(workspace.up()).rejects.toThrow(
+      mentions("the variables that db sets for its dependents", reason),
+    );
+
+    expect(hasStartedAnything()).toBe(false);
   });
 });

@@ -395,13 +395,16 @@ function rebuildHookEnv(
   service: ServiceConfig,
   { handle, config, registry, emit }: ServicePreStopContext,
 ): { env: Record<string, string>; omit: string[] } {
-  const reportMissing = (what: string, reason: string) =>
+  const missing: string[] = [];
+  const reportMissing = (what: string, reason: string) => {
+    missing.push(what);
     emit({
       kind: "error",
       message: `The preStop hook of "${name}" runs without ${what}: ${reason}`,
     });
+  };
   const failure = registry.planFailures?.get(name);
-  if (failure !== undefined) reportMissing("its plugin's variables", failure);
+  if (failure !== undefined) reportMissing("the variables that plugins set for it", failure);
 
   const consumerMode = handle.type === "process" ? "host" : "container";
   const plannedEnv = processEnvOf(registry.plans.get(name));
@@ -410,5 +413,5 @@ function rebuildHookEnv(
     onProblem: reportMissing,
     onLeftOut: reportMissing,
   });
-  return { env, omit: findLeftOut(env, service, plannedEnv) };
+  return { env, omit: findLeftOut(env, missing) };
 }

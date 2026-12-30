@@ -4,6 +4,7 @@ import { getMessage } from "../plugin/import";
 import { without } from "../records";
 import { CONSUMERS, effectiveMode, findPlannedService, type Consumer } from "./ports";
 import {
+  dependentVariables,
   fillReferences,
   fillRequired,
   fillVariables,
@@ -54,9 +55,12 @@ function findOutputProblems(registry: EndpointRegistry, names: string[]): string
   return names
     .filter((name) => registry.plans.has(name))
     .flatMap((name) =>
-      CONSUMERS.flatMap((consumer) =>
-        problemsOf(`the outputs of ${name}`, () => pluginOutputs(registry, name, consumer)),
-      ),
+      CONSUMERS.flatMap((consumer) => [
+        ...problemsOf(`the outputs of ${name}`, () => pluginOutputs(registry, name, consumer)),
+        ...problemsOf(`the variables that ${name} sets for its dependents`, () =>
+          dependentVariables(registry, name, consumer),
+        ),
+      ]),
     );
 }
 

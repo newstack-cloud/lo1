@@ -140,12 +140,6 @@ describe("planServices", () => {
     expect(checked.plan.dependentEnv?.(from)).toEqual({ DB_USER: "shop" });
   });
 
-  it("should refuse dependentEnv, which this version can't pass on yet", async () => {
-    await expect(planAll({ ...planMain({}), dependentEnv: () => ({}) })).rejects.toThrow(
-      "dependentEnv",
-    );
-  });
-
   it.each<[string, unknown, string]>([
     ["no plan", undefined, "plan: Invalid input"],
     ["a plan field it doesn't know", { ...planMain({}), teardown: true }, "teardown"],

@@ -296,7 +296,7 @@ describe("buildServiceEnv with variables that a plan sets", () => {
   });
 
   it.each(["KEY", "LO1_SERVICE_ORDERS_API_URL"])(
-    "should leave out the service's own %s if it can't be filled in, not use a weaker one",
+    "should leave out the service's own %s if it can't be filled in, not use another source's",
     (variable) => {
       const { env, problems } = build({ [variable]: "${{ missing.url }}" }, { KEY: "planned" });
 
