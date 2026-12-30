@@ -610,6 +610,7 @@ describe("preprocessServiceComposeFiles", () => {
       LO1_TEST_WINDOWS: "C:\\Users\\me",
       LO1_TEST_HOME: "~/code",
       LO1_TEST_EMPTY: "",
+      LO1_TEST_REPO: "https://github.com/example/app.git",
     };
     let dir: string;
     let webDir: string;
@@ -656,14 +657,18 @@ describe("preprocessServiceComposeFiles", () => {
       "$$code/app",
     ])("finds %s in the service's folder and leaves the variable in it", async (path) => {
       const web = await preprocess({
+        build: path,
         volumes: [`${path}:/app:ro`, { type: "bind", source: path, target: "/data" }],
+        env_file: [path],
       });
 
       const inServiceDir = `${webDir}/${path}`;
+      expect(web.build).toBe(inServiceDir);
       expect(web.volumes).toEqual([
         `${inServiceDir}:/app:ro`,
         { type: "bind", source: inServiceDir, target: "/data" },
       ]);
+      expect(web.env_file).toEqual([inServiceDir]);
     });
 
     it.each([
@@ -678,26 +683,101 @@ describe("preprocessServiceComposeFiles", () => {
       "${LO1_TEST_RELATIVE:+/srv/code}",
     ])("leaves %s as it is", async (path) => {
       const service = {
+        build: path,
         volumes: [`${path}:/app:ro`, { type: "bind", source: path, target: "/data" }],
+        env_file: [path],
       };
 
       const web = await preprocess(service);
 
+      expect(web.build).toBe(path);
       expect(web.volumes).toEqual(service.volumes);
+      expect(web.env_file).toEqual([path]);
     });
 
-    it("leaves a variable that holds a volume's name", async () => {
+    it("leaves a variable that holds a volume's name or a Git URL", async () => {
       const volumes = [
         "${LO1_TEST_BARE}:/data",
         "${LO1_TEST_UNSET:-cache}:/cache",
         "${LO1_TEST_BARE:-${LO1_TEST_UNSET:-./src}/app}:/nested",
       ];
       const web = await preprocess({
+        build: "$LO1_TEST_REPO",
         volumes,
       });
 
+      expect(web.build).toBe("$LO1_TEST_REPO");
       expect(web.volumes).toEqual(volumes);
     });
+  });
+
+  it("resolves string builds and env_file entries with options", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+    const webDir = join(dir, "web");
+    await mkdir(webDir);
+    const services = {
+      web: {
+        build: "./docker",
+        env_file: [".env", { path: ".env.local", required: false }, { path: "~/shared.env" }],
+      },
+    };
+    await writeFile(join(webDir, "compose.yaml"), toYaml({ services }));
+    const config = makeConfig({
+      web: { path: webDir, mode: "container", compose: "compose.yaml" },
+    });
+
+    await preprocessServiceComposeFiles(config, dir);
+
+    const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+    expect(doc.services.web.build).toBe(join(webDir, "docker"));
+    expect(doc.services.web.env_file).toEqual([
+      join(webDir, ".env"),
+      { path: join(webDir, ".env.local"), required: false },
+      { path: "~/shared.env" },
+    ]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("builds from the service directory when a build has no context", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+    const webDir = join(dir, "web");
+    await mkdir(webDir);
+    const services = {
+      web: { build: { dockerfile: "Dockerfile.dev" } },
+      base: { build: { context: "./docker" } },
+      worker: { extends: { service: "base" }, build: { target: "dev" } },
+    };
+    await writeFile(join(webDir, "compose.yaml"), toYaml({ services }));
+    const config = makeConfig({
+      web: { path: webDir, mode: "container", compose: "compose.yaml" },
+    });
+
+    await preprocessServiceComposeFiles(config, dir);
+
+    const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+    expect(doc.services.web.build).toEqual({ context: webDir, dockerfile: "Dockerfile.dev" });
+    expect(doc.services.worker.build).toEqual({ target: "dev" });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    "https://github.com/example/app.git#main:docker",
+    "git@github.com:example/app.git",
+    "ssh://git@github.com/example/app.git",
+    "github.com/example/app",
+    "docker-image://alpine",
+  ])("leaves the remote build context %s as it is", async (context) => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-preprocess-"));
+    const services = { web: { build: context }, worker: { build: { context } } };
+    await writeFile(join(dir, "compose.yaml"), toYaml({ services }));
+    const config = makeConfig({ web: { path: dir, mode: "container", compose: "compose.yaml" } });
+
+    await preprocessServiceComposeFiles(config, dir);
+
+    const doc = parseResult(await readFile(join(dir, ".lo1", "web.compose.yaml"), "utf-8"));
+    expect(doc.services.web.build).toBe(context);
+    expect(doc.services.worker.build.context).toBe(context);
+    await rm(dir, { recursive: true, force: true });
   });
 
   it("adds lo1's variables to a list-form environment without overriding the file's", async () => {
