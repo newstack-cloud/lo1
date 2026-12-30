@@ -3,6 +3,7 @@ import { platform } from "node:os";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { followLines } from "../output/line-buffer";
+import { stopCommand } from "../runner/process-tree";
 
 const debug = createLog("hooks");
 
@@ -23,18 +24,17 @@ export type HookResult = { exitCode: number; hookName: string };
 export type SpawnFn = (
   cmd: string,
   args: string[],
-  options: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
+  options: { cwd: string; env: Record<string, string> },
 ) => ChildProcess;
 
 function defaultSpawn(
   cmd: string,
   args: string[],
-  options: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
+  options: { cwd: string; env: Record<string, string> },
 ): ChildProcess {
   return spawn(cmd, args, {
     cwd: options.cwd,
     env: options.env,
-    signal: options.signal,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
@@ -58,6 +58,11 @@ export async function executeHook(
   spawnFn: SpawnFn = defaultSpawn,
 ): Promise<HookResult> {
   debug("executeHook: name=%s command=%s cwd=%s", hookName, command, options.cwd);
+  const { signal } = options;
+  const describeInterrupt = () =>
+    new HookError(`Hook "${hookName}" was interrupted`, hookName, null);
+  if (signal?.aborted) throw describeInterrupt();
+
   const { cmd, args } = getShellArgs(command);
   const mergedEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -68,7 +73,6 @@ export async function executeHook(
   const child = spawnFn(cmd, args, {
     cwd: options.cwd,
     env: mergedEnv,
-    signal: options.signal,
   });
 
   const onOutput = options.onOutput;
@@ -78,12 +82,23 @@ export async function executeHook(
     followLines(child.stderr, (text) => onOutput({ stream: "stderr", text }));
 
   return new Promise<HookResult>((resolve, reject) => {
+    // Waits for what the hook ran to stop, so that it can't undo what lo1 does next, such as a
+    // `lo1 restart` starting a service again.
+    const interrupt = async () => {
+      if (child.pid !== undefined && child.exitCode === null) await stopCommand(child.pid);
+      reject(describeInterrupt());
+    };
+    const onAbort = () => void interrupt();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     child.on("error", (err) => {
       reject(new HookError(`Hook "${hookName}" failed to start: ${err.message}`, hookName, null));
     });
 
     child.on("close", (code) => {
       debug("executeHook: name=%s exit=%d", hookName, code);
+      if (signal?.aborted) return;
+      signal?.removeEventListener("abort", onAbort);
       if (code === 0) {
         resolve({ exitCode: 0, hookName });
       } else {

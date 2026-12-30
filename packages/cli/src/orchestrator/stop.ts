@@ -236,6 +236,29 @@ async function stopServiceHandles(
   }
 }
 
+async function runWorkspacePreStop(
+  { hooks }: WorkspaceConfig,
+  { workspaceDir, executeHook, emit, signal }: StopServicesContext,
+): Promise<void> {
+  if (!hooks?.preStop) return;
+
+  emit({ kind: "phase", phase: "Running preStop hook" });
+  try {
+    await executeHook("workspace:preStop", hooks.preStop, {
+      cwd: workspaceDir,
+      env: {},
+      signal,
+      onOutput: (output) => emit({ kind: "hook", hook: "preStop", output }),
+    });
+  } catch (err) {
+    // The interruption ended the hook, so it hasn't failed.
+    if (signal?.aborted) return debug("the workspace's preStop hook was interrupted");
+    // Reported like a service's own preStop, so that a broken hook can't keep services running.
+    const message = err instanceof Error ? err.message : String(err);
+    emit({ kind: "error", message: `The workspace's preStop hook failed: ${message}` });
+  }
+}
+
 export async function stopWorkspace(
   options: StopOptions,
   overrides: Partial<StopDeps> = {},
@@ -274,21 +297,7 @@ export async function stopWorkspace(
     return;
   }
 
-  if (config?.hooks?.preStop) {
-    emit({ kind: "phase", phase: "Running preStop hook" });
-    try {
-      await deps.executeHook("workspace:preStop", config.hooks.preStop, {
-        cwd: workspaceDir,
-        env: {},
-        signal: options.signal,
-        onOutput: (output) => emit({ kind: "hook", hook: "preStop", output }),
-      });
-    } catch (err) {
-      // Reported like a service's own preStop, so that a broken hook can't keep services running.
-      const message = err instanceof Error ? err.message : String(err);
-      emit({ kind: "error", message: `The workspace's preStop hook failed: ${message}` });
-    }
-  }
+  if (config) await runWorkspacePreStop(config, servicesContext);
 
   const handles = options.handles
     ? [...options.handles, ...untrackedProcessHandles(state, options.handles, deps.exec)]
