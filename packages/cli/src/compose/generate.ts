@@ -51,7 +51,6 @@ export type ComposeResult = {
   yaml: string;
   fileArgs: string[];
   projectName: string;
-  pluginEnvVars: Record<string, string>;
   infraServices: string[];
   appServices: string[];
 };
@@ -89,11 +88,10 @@ export function generateCompose(
     volumes: {},
   };
 
-  const pluginEnvVars: Record<string, string> = {};
   const infraServices: string[] = [];
 
   const registry = buildEndpointRegistry(config, toPlannedServices(plans, config.services), plans);
-  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
+  const envFor = containerEnvBuilder(config, registry);
   const appServices = [
     ...addContainerServices(doc, config, plans, envFor),
     ...addPlannedServices(doc, registry, plans, envFor),
@@ -112,7 +110,7 @@ export function generateCompose(
   const yaml = serializeCompose(doc);
 
   debug("generateCompose: infra=%d app=%d services", infraServices.length, appServices.length);
-  return { yaml, fileArgs, projectName, pluginEnvVars, infraServices, appServices };
+  return { yaml, fileArgs, projectName, infraServices, appServices };
 }
 
 function serializeCompose(doc: ComposeDocument): string {
@@ -123,7 +121,6 @@ function serializeCompose(doc: ComposeDocument): string {
 type ReplaceContainersOptions = {
   config: WorkspaceConfig;
   workspaceDir: string;
-  pluginEnvVars: Record<string, string>;
   /** Every service in the workspace, for the containers' environment. */
   registry: EndpointRegistry;
 };
@@ -135,11 +132,11 @@ type ReplaceContainersOptions = {
 export async function replacePlannedContainers(
   name: string,
   plan: ServicePlan,
-  { config, workspaceDir, pluginEnvVars, registry }: ReplaceContainersOptions,
+  { config, workspaceDir, registry }: ReplaceContainersOptions,
 ): Promise<string> {
   const yaml = await readFile(join(workspaceDir, ".lo1", COMPOSE_FILE), "utf-8");
   const doc = parseYaml(yaml) as ComposeDocument;
-  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
+  const envFor = containerEnvBuilder(config, registry);
   addPlannedServices(doc, registry, new Map([[name, plan]]), envFor);
   return serializeCompose(doc);
 }
@@ -157,17 +154,16 @@ type ContainerEnvBuilder = (
 
 /**
  * Builds the environment lo1 gives a service it runs in a container: discovery
- * variables for every other service, plugin variables, what a plan sets, then the
- * service's own env. Compose expands `$` in these values. Only the text of the service's
- * own env may use that, so `$` is escaped in the rest.
+ * variables for every other service, what a plan sets, then the service's own env.
+ * Compose expands `$` in these values. Only the text of the service's own env may use
+ * that, so `$` is escaped in the rest.
  */
 export function containerEnvBuilder(
   config: WorkspaceConfig,
-  pluginEnvVars: Record<string, string>,
   registry: EndpointRegistry,
 ): ContainerEnvBuilder {
   return (name, service, plannedEnv) =>
-    buildServiceEnv(name, service, config, registry, pluginEnvVars, "container", {
+    buildServiceEnv(name, service, config, registry, "container", {
       plannedEnv,
       escape: escapeDollars,
     });
@@ -544,12 +540,11 @@ export function joinWorkspaceNetwork(svc: ParsedComposeService, netId: string): 
 export async function preprocessServiceComposeFiles(
   config: WorkspaceConfig,
   workspaceDir = ".",
-  pluginEnvVars: Record<string, string> = {},
   registry = buildEndpointRegistry(config),
 ): Promise<void> {
   const lo1Dir = join(workspaceDir, ".lo1");
   await mkdir(lo1Dir, { recursive: true });
-  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
+  const envFor = containerEnvBuilder(config, registry);
 
   for (const [name, service] of Object.entries(config.services)) {
     if (!service.compose || !usesComposeFile(service)) continue;

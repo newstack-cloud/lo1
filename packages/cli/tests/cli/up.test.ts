@@ -301,7 +301,6 @@ describe("startWatching", () => {
           },
         ],
       ]),
-      pluginEnvVars: {},
       compose: { projectName: "lo1-shop", fileArgs: [], cwd: "/ws" },
     } as unknown as Parameters<typeof startWatching>[0];
 
@@ -362,7 +361,6 @@ describe("startWatching", () => {
       registry: { endpoints: new Map() },
       plugins: new Map([["box", plugin]]),
       plannedServices: { db: { kind: "process" } },
-      pluginEnvVars: {},
       compose: { projectName: "lo1-shop", fileArgs: [], cwd: dir },
     } as unknown as Parameters<typeof startWatching>[0];
     try {

@@ -163,7 +163,6 @@ export async function restartServices(
       planFailures: loaded.planFailures,
     },
     plannedServices,
-    pluginEnvVars: state.pluginEnvVars ?? {},
     compose: { projectName: state.projectName, fileArgs: state.fileArgs, cwd: workspaceDir },
     detached: true,
     signal,

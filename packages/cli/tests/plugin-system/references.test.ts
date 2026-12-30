@@ -1251,7 +1251,6 @@ describe.skip("variables a plugin sets for dependents (skipped until lo1 runs pl
     expect(workspace.processes.api.env.REGION).toBe("eu");
   });
 
-  // So these can't go in the state file's `pluginEnvVars`, which `lo1 restart` reads.
   it("should not write them to the state file, where a password would outlive the run", async () => {
     workspace = await createWorkspace({
       plugin: setsForDependents(() => ({ DATABASE_URL: "fixture://user:hunter2@db" })),

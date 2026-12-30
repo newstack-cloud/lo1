@@ -61,7 +61,6 @@ type WorkspaceHookContext = {
   hookName: "postInfrastructure" | "postSetup" | "preStop";
   config: WorkspaceConfig;
   workspaceDir: string;
-  pluginEnvVars: Record<string, string>;
   signal?: AbortSignal;
   deps: OrchestratorDeps;
   emit: (event: OrchestratorEvent) => void;
@@ -73,7 +72,6 @@ type LayerStartContext = {
   plugins: Map<string, Plugin>;
   plans: ServicePlans;
   registry: EndpointRegistry;
-  pluginEnvVars: Record<string, string>;
   workspaceDir: string;
   compose: ComposeContext;
   processes: ProcessRecord;
@@ -166,7 +164,6 @@ export async function startWorkspace(
     fileArgs: composeResult.fileArgs,
     workspaceDir,
     services: {} as Record<string, ServiceState>,
-    pluginEnvVars: composeResult.pluginEnvVars,
     ...(options.modeOverride && { modeOverride: options.modeOverride }),
     ...(leftOut.length > 0 && { leftOut }),
     infraServices: composeResult.infraServices,
@@ -200,7 +197,6 @@ export async function startWorkspace(
   const hookCtx = {
     config,
     workspaceDir,
-    pluginEnvVars: composeResult.pluginEnvVars,
     signal: options.signal,
     deps,
     emit,
@@ -223,7 +219,6 @@ export async function startWorkspace(
     plugins,
     plans,
     registry,
-    pluginEnvVars: composeResult.pluginEnvVars,
     workspaceDir,
     compose: composeContext,
     processes: createProcessRecord((services) => saveServices(services, { ready: false })),
@@ -258,7 +253,6 @@ export async function startWorkspace(
     plugins,
     registry,
     plannedServices,
-    pluginEnvVars: composeResult.pluginEnvVars,
     compose: composeContext,
     timings: timer.result(),
   };
@@ -329,7 +323,7 @@ async function generateFiles(
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
-  await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars, registry);
+  await preprocessServiceComposeFiles(config, workspaceDir, registry);
 
   const infraInitTasks = extraComposeInitTasks(config);
   composeResult.infraServices.push(...extraServices);
@@ -479,7 +473,7 @@ async function runWorkspaceHook(ctx: WorkspaceHookContext): Promise<void> {
   ctx.emit({ kind: "phase", phase: `Running ${ctx.hookName} hook` });
   await ctx.deps.executeHook(`workspace:${ctx.hookName}`, command, {
     cwd: ctx.workspaceDir,
-    env: ctx.pluginEnvVars,
+    env: {},
     signal: ctx.signal,
     onOutput: (output) => ctx.emit({ kind: "hook", hook: ctx.hookName, output }),
   });
@@ -506,7 +500,6 @@ async function startLayerService(name: string, ctx: LayerStartContext): Promise<
     serviceConfig,
     config: ctx.config,
     registry: ctx.registry,
-    pluginEnvVars: ctx.pluginEnvVars,
     workspaceDir: ctx.workspaceDir,
     compose: ctx.compose,
     plugin: findPluginLifecycle(name, ctx),

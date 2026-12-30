@@ -60,7 +60,6 @@ export type StartServiceOptions = {
   serviceConfig: ServiceConfig;
   config: WorkspaceConfig;
   registry: EndpointRegistry;
-  pluginEnvVars: Record<string, string>;
   workspaceDir: string;
   compose?: ComposeContext;
   /** For a service that a plugin planned. */
@@ -137,7 +136,6 @@ export async function startService(
     serviceConfig,
     options.config,
     options.registry,
-    options.pluginEnvVars,
     runner === "process" ? "host" : "container",
     { plannedEnv },
   );

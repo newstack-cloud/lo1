@@ -288,7 +288,6 @@ export async function stopWorkspace(
     config,
     workspaceDir,
     plannedServices: state?.plannedServices,
-    pluginEnvVars: state?.pluginEnvVars ?? {},
     executeHook: deps.executeHook,
     planTimeoutMs: deps.planTimeoutMs,
     emit,
@@ -355,8 +354,6 @@ export type ServicePreStopContext = {
   config: WorkspaceConfig;
   workspaceDir: string;
   registry: EndpointRegistry;
-  /** The plugin variables the service was started with, as its other hooks get them. */
-  pluginEnvVars?: Record<string, string>;
   executeHook: OrchestratorDeps["executeHook"];
   emit: (event: OrchestratorEvent) => void;
   signal?: AbortSignal;
@@ -396,7 +393,7 @@ export async function runServicePreStop(ctx: ServicePreStopContext): Promise<voi
 function rebuildHookEnv(
   name: string,
   service: ServiceConfig,
-  { handle, config, registry, pluginEnvVars = {}, emit }: ServicePreStopContext,
+  { handle, config, registry, emit }: ServicePreStopContext,
 ): { env: Record<string, string>; omit: string[] } {
   const reportMissing = (what: string, reason: string) =>
     emit({
@@ -408,7 +405,7 @@ function rebuildHookEnv(
 
   const consumerMode = handle.type === "process" ? "host" : "container";
   const plannedEnv = processEnvOf(registry.plans.get(name));
-  const env = buildServiceEnv(name, service, config, registry, pluginEnvVars, consumerMode, {
+  const env = buildServiceEnv(name, service, config, registry, consumerMode, {
     plannedEnv,
     onProblem: reportMissing,
     onLeftOut: reportMissing,
