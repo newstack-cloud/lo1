@@ -89,7 +89,7 @@ This project uses Zod to define the primary schema that is made available throug
 bun run --filter @lo1/sdk build:schema
 ```
 
-_It also runs automatically on `bun run build`._
+_It also runs automatically on `bun run build`. Commit the result: CI fails if it's out of date._
 
 ## Conventional Commits
 
