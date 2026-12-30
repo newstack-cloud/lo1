@@ -62,6 +62,24 @@ bun --filter @lo1/cli add @lo1/sdk@workspace:*
 bun run --filter @lo1/sdk build
 ```
 
+### Dependency updates
+
+[Renovate](https://docs.renovatebot.com) keeps dependencies up to date, configured by
+`renovate.json` on top of NewStack's
+[shared preset](https://github.com/newstack-cloud/renovate-config), and run by
+`.github/workflows/renovate.yml`.
+
+| Update | What happens |
+|---|---|
+| npm minor and patch, at least 3 days old | One grouped pull request a week, merged by Renovate once every check passes |
+| GitHub Actions, including majors (despite their `major-update` label) | Grouped, and merged the same way |
+| Actions in `release-please.yml` and `renovate.yml` | Grouped, for a maintainer to review and merge, since no pull request runs those workflows |
+| npm major | Its own pull request, labelled `major-update`, for a maintainer to review and merge |
+| The supported Node version, and `examples/` | Updated by hand |
+
+Nothing opens security fixes for packages that are only in `bun.lock`. `bun audit` fails CI on a
+high or critical advisory, which also stops Renovate merging until someone fixes it.
+
 ## Testing
 
 ```bash
