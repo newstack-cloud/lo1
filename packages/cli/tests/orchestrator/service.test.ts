@@ -7,6 +7,7 @@ import {
   type StartServiceDeps,
 } from "../../src/orchestrator/service";
 import { ComposeExecError } from "../../src/runner/compose";
+import type { ProcessHandle } from "../../src/runner/process";
 import { ReadinessProbeError } from "../../src/readiness/probe";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 import {
@@ -35,15 +36,22 @@ function makeRegistry(): EndpointRegistry {
   return buildEndpointRegistry(makeConfig());
 }
 
+/** A process that keeps running, unless `overrides` says otherwise. */
+function fakeProcess(serviceName: string, overrides: Partial<ProcessHandle> = {}): ProcessHandle {
+  return {
+    serviceName,
+    pid: 12345,
+    running: true,
+    stop: mock(() => Promise.resolve(0)),
+    exitPromise: new Promise(() => {}),
+    detach: mock(() => {}),
+    ...overrides,
+  };
+}
+
 function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
   return {
-    startProcess: mock((_opts) => ({
-      serviceName: _opts.serviceName,
-      pid: 12345,
-      running: true,
-      stop: mock(() => Promise.resolve(0 as number | null)),
-      exitPromise: new Promise<number | null>(() => {}),
-    })),
+    startProcess: mock(({ serviceName }) => fakeProcess(serviceName)),
     executeHook: mock((_name, _cmd, _opts) => Promise.resolve({ exitCode: 0, hookName: _name })),
     buildServiceEnv: mock((_name, _svc, _config, _reg, _mode) => ({ PORT: "3000" })),
     waitForReady: mock(() => Promise.resolve()),
@@ -58,14 +66,10 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
 
 const compose = { projectName: "lo1-my-platform", fileArgs: [".lo1/c.yaml"], cwd: "/workspace" };
 
-function exitingProcess(code: number | null) {
-  return mock((_opts: { serviceName: string }) => ({
-    serviceName: _opts.serviceName,
-    pid: 12345,
-    running: false,
-    stop: mock(() => Promise.resolve(code)),
-    exitPromise: Promise.resolve(code),
-  }));
+function exitingProcess(code: number | null, stop = mock(() => Promise.resolve(code))) {
+  return mock(({ serviceName }: { serviceName: string }) =>
+    fakeProcess(serviceName, { running: false, stop, exitPromise: Promise.resolve(code) }),
+  );
 }
 
 function makeOptions(overrides: Partial<StartServiceOptions> = {}): StartServiceOptions {
@@ -239,8 +243,8 @@ describe("startService", () => {
 
   it("should fail when a dev-mode init task exits non-zero", async () => {
     const config = makeConfig({ migrate: { initTask: true } });
-    const startProcess = exitingProcess(3);
-    const deps = makeDeps({ startProcess });
+    const stop = mock(() => Promise.resolve(3));
+    const deps = makeDeps({ startProcess: exitingProcess(3, stop) });
     const options = makeOptions({
       serviceName: "migrate",
       serviceConfig: config.services.migrate,
@@ -250,7 +254,7 @@ describe("startService", () => {
     await expect(startService(options, deps)).rejects.toThrow(
       'Init task "migrate" exited with code 3',
     );
-    expect(startProcess.mock.results[0].value.stop).toHaveBeenCalled();
+    expect(stop).toHaveBeenCalled();
   });
 
   it("should run postStart only after a dev-mode init task has exited", async () => {
@@ -270,13 +274,7 @@ describe("startService", () => {
     const stop = mock(() => Promise.resolve(null));
     const config = makeConfig({ migrate: { initTask: true } });
     const deps = makeDeps({
-      startProcess: mock((_opts) => ({
-        serviceName: _opts.serviceName,
-        pid: 1,
-        running: true,
-        stop,
-        exitPromise: new Promise<number | null>(() => {}),
-      })),
+      startProcess: mock(({ serviceName }) => fakeProcess(serviceName, { stop })),
     });
     const controller = new AbortController();
     const options = makeOptions({
@@ -303,15 +301,9 @@ describe("startService", () => {
         callOrder.push("hook");
         return Promise.resolve({ exitCode: 0, hookName: _name });
       }),
-      startProcess: mock((_opts) => {
+      startProcess: mock(({ serviceName }) => {
         callOrder.push("start");
-        return {
-          serviceName: _opts.serviceName,
-          pid: 12345,
-          running: true,
-          stop: mock(() => Promise.resolve(0 as number | null)),
-          exitPromise: new Promise<number | null>(() => {}),
-        };
+        return fakeProcess(serviceName);
       }),
     });
     const options = makeOptions({ serviceConfig: config.services.api, config });
@@ -331,15 +323,9 @@ describe("startService", () => {
         callOrder.push("hook");
         return Promise.resolve({ exitCode: 0, hookName: _name });
       }),
-      startProcess: mock((_opts) => {
+      startProcess: mock(({ serviceName }) => {
         callOrder.push("start");
-        return {
-          serviceName: _opts.serviceName,
-          pid: 12345,
-          running: true,
-          stop: mock(() => Promise.resolve(0 as number | null)),
-          exitPromise: new Promise<number | null>(() => {}),
-        };
+        return fakeProcess(serviceName);
       }),
     });
     const options = makeOptions({ serviceConfig: config.services.api, config });
@@ -622,13 +608,7 @@ describe("startService", () => {
     });
     const stopMock = mock(() => Promise.resolve(0 as number | null));
     const deps = makeDeps({
-      startProcess: mock((_opts) => ({
-        serviceName: _opts.serviceName,
-        pid: 12345,
-        running: true,
-        stop: stopMock,
-        exitPromise: new Promise<number | null>(() => {}),
-      })),
+      startProcess: mock(({ serviceName }) => fakeProcess(serviceName, { stop: stopMock })),
       waitForReady: mock(() =>
         Promise.reject(new ReadinessProbeError("api", "http://localhost:3000/health", "timed out")),
       ),
