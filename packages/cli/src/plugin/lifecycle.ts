@@ -5,18 +5,16 @@ import type {
   PrepareContext,
   ServicePlan,
   StepResult,
-  Viewpoint,
   WorkspaceConfig,
 } from "@lo1/sdk";
 import { containerName } from "../compose/plan";
 import { createLog } from "../debug";
-import { toPlannedServices } from "../discovery/ports";
+import { fillReferences, fillVariables, pluginOutputs } from "../discovery/references";
+import type { EndpointRegistry } from "../discovery/registry";
 import { createLogger } from "../orchestrator/load";
 import { raceAbort, type ComposeContext } from "../orchestrator/service";
 import type { OrchestratorDeps, OrchestratorEvent } from "../orchestrator/types";
-import { serviceUrl } from "../proxy/domains";
 import { PluginError } from "./loader";
-import { hasReference } from "./plan";
 import { toPluginService } from "./service";
 
 const debug = createLog("plugin:lifecycle");
@@ -35,6 +33,8 @@ export type PluginLifecycleOptions = {
   plugin: Plugin;
   plan: ServicePlan;
   config: WorkspaceConfig;
+  /** Every service in the workspace, with this one's plan. */
+  registry: EndpointRegistry;
   workspaceDir: string;
   compose: ComposeContext;
   signal?: AbortSignal;
@@ -121,10 +121,13 @@ async function runStep(
 }
 
 function beforeStartContext(run: LifecycleRun): BeforeStartContext {
-  const { name, config, workspaceDir, emit } = run.options;
+  const { name, plan, config, registry, workspaceDir, emit } = run.options;
   return {
     ...toPluginService(name, config, workspaceDir),
-    resolve: refuseReferences,
+    resolve: (text, container) => {
+      if (container !== undefined) assertPlannedContainer("resolve", plan, container);
+      return fillReferences(registry, text, container === undefined ? "host" : "container");
+    },
     step: (title, work) => {
       const result = runStep(run, title, work);
       // Without this, a step that fails and that the plugin didn't await would crash lo1.
@@ -143,12 +146,29 @@ function prepareContext(run: LifecycleRun): PrepareContext {
   const { options, signal } = run;
   return {
     ...beforeStartContext(run),
-    outputs: options.plan.outputs?.(hostViewpoint(options)) ?? {},
+    outputs: pluginOutputs(options.registry, options.name, "host"),
     exec: async (container, argv, { input, env = {} } = {}) => {
       signal.throwIfAborted();
-      Object.values(env).forEach(refuseReferences);
       const service = findRunningContainer(options, container);
-      return options.execInContainer({ ...options.compose, service, argv, input, env, signal });
+      const filled = fillVariables(
+        env,
+        (text, how) => fillReferences(options.registry, text, "container", how),
+        {
+          onLeftOut: (variable, reason) =>
+            options.emit({
+              kind: "error",
+              message: `A command in ${service} runs without ${variable}, since ${reason}`,
+            }),
+        },
+      );
+      return options.execInContainer({
+        ...options.compose,
+        service,
+        argv,
+        input,
+        env: filled,
+        signal,
+      });
     },
   };
 }
@@ -166,48 +186,20 @@ function describeFailure(err: unknown, withCause = true): string {
   return message.includes(cause) ? message : `${message}: ${cause}`;
 }
 
-/** Returns text as it is. A reference in it would otherwise reach a command unfilled. */
-function refuseReferences(text: string): string {
-  if (hasReference(text)) {
-    throw new PluginError("This version of lo1 can't fill in ${{ }} references yet");
-  }
-  return text;
-}
-
-/** The service as the plugin's own code reaches it, which runs on the host. */
-function hostViewpoint({ name, plan, config }: PluginLifecycleOptions): Viewpoint {
-  const planned = toPlannedServices(new Map([[name, plan]]), config.services);
-  const service = planned[name];
-  const proxyUrl = config.proxy?.enabled === false ? undefined : serviceUrl(config, name, planned);
-
-  return {
-    address: (key = "main") => {
-      const ports =
-        service.kind === "containers"
-          ? Object.entries(service.ports).map(([name, { hostPort }]) => [name, hostPort] as const)
-          : [["main", config.services[name].port] as const];
-      const port = new Map(ports).get(key);
-      if (port === undefined) throw new PluginError(`The service has no port called "${key}"`);
-      return { host: "localhost", port };
-    },
-    resolve: refuseReferences,
-    ...(proxyUrl && { proxyUrl }),
-  };
-}
-
-/** The Compose name of a container that `exec` can run a command in. */
-function findRunningContainer(
-  { name, plan: { run }, config }: PluginLifecycleOptions,
-  key: string,
-): string {
+function assertPlannedContainer(method: string, { run }: ServicePlan, key: string): void {
   if (run.kind !== "containers") {
-    throw new PluginError("exec needs a container, and this service runs as a process");
+    throw new PluginError(`${method} needs a container, and this service runs as a process`);
   }
 
   if (!Object.hasOwn(run.containers, key)) {
     const known = Object.keys(run.containers).join(", ");
-    throw new PluginError(`exec: the plan has no container "${key}", only: ${known}`);
+    throw new PluginError(`${method}: the plan has no container "${key}", only: ${known}`);
   }
+}
+
+/** The Compose name of a container that `exec` can run a command in. */
+function findRunningContainer({ name, plan, config }: PluginLifecycleOptions, key: string): string {
+  assertPlannedContainer("exec", plan, key);
 
   if (key === "main" && config.services[name].initTask) {
     throw new PluginError(

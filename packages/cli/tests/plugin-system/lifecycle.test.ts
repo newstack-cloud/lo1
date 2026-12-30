@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { PrepareContext, ServicePlan, WatchSignal } from "@lo1/sdk";
+import type { ServicePlan, WatchSignal } from "@lo1/sdk";
 import type { ContainerExecOptions } from "../../src/runner/exec";
 import { createWorkspace, fixturePlan, hasEvent, mentions, type TestWorkspace } from "./workspace";
 
@@ -636,21 +636,13 @@ describe("a plugin service's lifecycle", () => {
     });
   });
 
-  it.each([
-    ["resolve", ({ resolve }: PrepareContext) => void resolve("${{ db.url }}"), "references"],
-    [
-      "exec's env",
-      ({ exec }: PrepareContext) => exec("main", ["ls"], { env: { URL: "${{ db.url }}" } }),
-      "references",
-    ],
-    ["task", ({ task }: PrepareContext) => task({ command: "migrate" }), "tasks"],
-  ])("should say that this version can't do what %s needs", async (_case, use, message) => {
+  it("should say that this version can't run a plugin's tasks", async () => {
     workspace = await createWorkspace({
-      plugin: { prepare: async (context) => void (await use(context)) },
+      plugin: { prepare: ({ task }) => task({ command: "migrate" }) },
       services: { db },
     });
 
-    await expect(workspace.up()).rejects.toThrow(mentions("db", "This version of lo1", message));
+    await expect(workspace.up()).rejects.toThrow(mentions("db", "This version of lo1", "tasks"));
   });
 
   // Stopping a container isn't in the journal, so `preStop` marks when the old one goes.

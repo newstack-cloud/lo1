@@ -188,7 +188,6 @@ type WatchingOptions = {
   runId?: string;
   signal: AbortSignal;
   onEvent: (event: OrchestratorEvent) => void;
-  modeOverride?: "dev" | "container";
 } & Pick<WorkspaceLockOptions, "onStopRequest" | "onLost">;
 
 /**
@@ -198,19 +197,20 @@ type WatchingOptions = {
  */
 export function startWatching(
   result: Awaited<ReturnType<typeof startWorkspace>>,
-  { workspaceDir, runId, signal, onEvent, modeOverride, onStopRequest, onLost }: WatchingOptions,
+  { workspaceDir, runId, signal, onEvent, onStopRequest, onLost }: WatchingOptions,
 ): WatchHandle | undefined {
   const records = new Map<string, ServiceRecord>();
   const reload = async (name: string) => {
     // `lo1 down` or `lo1 up` in another terminal may have stopped everything since.
     const state = await requireRunningWorkspace(workspaceDir, runId);
     records.set(name, createServiceRecord(workspaceDir, name, state));
-    const latest = await loadRestartConfig([name], workspaceDir, modeOverride);
+    const latest = await loadRestartConfig([name], workspaceDir, state);
     const config = await untilInterrupted(
       resolvePluginSettings(latest, result.plugins, workspaceDir, [name]),
       signal,
     );
-    return { config, registry: buildEndpointRegistry(config, result.plannedServices) };
+    const { plans } = result.registry;
+    return { config, registry: buildEndpointRegistry(config, result.plannedServices, plans) };
   };
   const onReplaced = async (handle: ServiceHandle) => {
     const name = handle.serviceName;
@@ -396,7 +396,6 @@ export const upCommand = new Command("up")
         controller,
         signal: controller.signal,
         onEvent,
-        modeOverride,
         ...whenStopped,
       });
     } catch (err) {

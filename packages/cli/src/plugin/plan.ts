@@ -29,10 +29,6 @@ export async function planServices(
 
   for (const [name, service] of Object.entries(config.services)) {
     if (service.mode === "skip") continue;
-    if (Object.values(service.env ?? {}).some(hasReference)) {
-      problems.push(`${name}: this version of lo1 can't fill in \${{ }} references in env yet`);
-    }
-
     const plugin = plugins.get(service.type);
     if (!plugin) continue;
 
@@ -73,27 +69,9 @@ function findRunSettings(service: ServiceConfig): string[] {
     .map((setting) => `can't set ${setting}, because the plugin decides what to run`);
 }
 
-export function hasReference(text: string): boolean {
-  return /\$\{\{.*?\}\}/s.test(text);
-}
-
 /** Parts of the contract that this version would otherwise ignore without saying so. */
-function findUnsupported({ run, dependentEnv }: ServicePlan): string[] {
-  const texts =
-    run.kind === "process"
-      ? [run.command, ...Object.values(run.env ?? {})]
-      : Object.values(run.containers).flatMap(({ command, entrypoint, environment }) => [
-          ...(command ?? []),
-          ...(entrypoint ?? []),
-          ...Object.values(environment ?? {}),
-        ]);
-
-  return [
-    ...(texts.some(hasReference)
-      ? ["this version of lo1 can't fill in ${{ }} references in a plan yet"]
-      : []),
-    ...(dependentEnv ? ["this version of lo1 doesn't support dependentEnv yet"] : []),
-  ];
+function findUnsupported({ dependentEnv }: ServicePlan): string[] {
+  return dependentEnv ? ["this version of lo1 doesn't support dependentEnv yet"] : [];
 }
 
 /**

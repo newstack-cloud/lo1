@@ -2,6 +2,7 @@ import { describe, it, expect, mock } from "bun:test";
 import { resolve } from "node:path";
 import { createLogger, OrchestratorError } from "../../src/orchestrator/load";
 import { startWorkspace } from "../../src/orchestrator/start";
+import { buildEndpointRegistry } from "../../src/discovery/registry";
 import type { ServiceHandle } from "../../src/orchestrator/service";
 import type { OrchestratorDeps, OrchestratorEvent, WorkspaceState } from "../../src/orchestrator/types";
 import type { WorkspaceConfig, Plugin, ServiceConfig } from "@lo1/sdk";
@@ -53,22 +54,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
       order: ["api", "web"],
       serviceCount: 2,
     })),
-    buildEndpointRegistry: mock(() => ({
-      endpoints: new Map([
-        [
-          "api",
-          {
-            name: "api",
-            port: 3000,
-            hostPort: 3000,
-            internalUrl: "http://api:3000",
-            externalUrl: "http://localhost:3000",
-            proxyUrl: "http://api.my-platform.local",
-            mode: "dev" as const,
-          },
-        ],
-      ]),
-    })),
+    buildEndpointRegistry: mock(buildEndpointRegistry),
     generateCompose: mock(() => ({
       yaml: "version: '3'",
       projectName: "lo1-my-platform",

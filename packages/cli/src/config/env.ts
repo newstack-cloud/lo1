@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { platform } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { createLog } from "../debug";
@@ -31,4 +32,20 @@ export async function loadWorkspaceEnv(
 
   debug("loadWorkspaceEnv: loaded %d variable(s)", loaded.length);
   return loaded;
+}
+
+/** lo1's own environment for something it runs, without the variables in `omit`. */
+export function inheritedEnv(
+  omit: string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+  os: NodeJS.Platform = platform(),
+): Record<string, string> {
+  // On Windows, `Path` and `PATH` are the same variable.
+  const toKey = (name: string) => (os === "win32" ? name.toUpperCase() : name);
+  const omitted = new Set(omit.map(toKey));
+  const inherited: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined && !omitted.has(toKey(name))) inherited[name] = value;
+  }
+  return inherited;
 }

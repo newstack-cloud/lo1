@@ -139,7 +139,7 @@ export async function startWorkspace(
   // Nothing has changed yet, so on Ctrl+C there's no need to wait for a plugin that's planning.
   const loaded = await raceAbort(loadWorkspace(deps, options, workspaceDir, emit), options.signal);
   if (loaded === "aborted") throw new OrchestratorError("Startup aborted");
-  const { config, dag, registry, plugins, plans, plannedServices } = loaded;
+  const { config, dag, registry, plugins, plans, plannedServices, leftOut } = loaded;
   checkAborted(options.signal);
   await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
   checkAborted(options.signal);
@@ -168,6 +168,7 @@ export async function startWorkspace(
     services: {} as Record<string, ServiceState>,
     pluginEnvVars: composeResult.pluginEnvVars,
     ...(options.modeOverride && { modeOverride: options.modeOverride }),
+    ...(leftOut.length > 0 && { leftOut }),
     infraServices: composeResult.infraServices,
     infraInitTasks,
     ...(Object.keys(plannedServices).length > 0 && { plannedServices }),
@@ -321,19 +322,14 @@ async function cleanupStaleWorkspace(
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
   deps: OrchestratorDeps,
-  { config, extraServices, plannedServices, composeResult }: LoadedWorkspace,
+  { config, extraServices, registry, plannedServices, composeResult }: LoadedWorkspace,
   workspaceDir: string,
   emit: (event: OrchestratorEvent) => void,
 ): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
   await deps.writeComposeFile(composeResult.yaml, workspaceDir);
-  await preprocessServiceComposeFiles(
-    config,
-    workspaceDir,
-    composeResult.pluginEnvVars,
-    plannedServices,
-  );
+  await preprocessServiceComposeFiles(config, workspaceDir, composeResult.pluginEnvVars, registry);
 
   const infraInitTasks = extraComposeInitTasks(config);
   composeResult.infraServices.push(...extraServices);

@@ -9,7 +9,11 @@ import {
 import { ComposeExecError } from "../../src/runner/compose";
 import { ReadinessProbeError } from "../../src/readiness/probe";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
-import type { EndpointRegistry } from "../../src/discovery/registry";
+import {
+  buildEndpointRegistry,
+  buildServiceEnv,
+  type EndpointRegistry,
+} from "../../src/discovery/registry";
 
 function makeConfig(services: Record<string, Partial<ServiceConfig>> = {}): WorkspaceConfig {
   const svcEntries: Record<string, ServiceConfig> = {};
@@ -28,22 +32,7 @@ function makeConfig(services: Record<string, Partial<ServiceConfig>> = {}): Work
 }
 
 function makeRegistry(): EndpointRegistry {
-  return {
-    endpoints: new Map([
-      [
-        "api",
-        {
-          name: "api",
-          port: 3000,
-          hostPort: 3000,
-          internalUrl: "http://api:3000",
-          externalUrl: "http://localhost:3000",
-          proxyUrl: "http://api.my-platform.local",
-          mode: "dev" as const,
-        },
-      ],
-    ]),
-  };
+  return buildEndpointRegistry(makeConfig());
 }
 
 function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
@@ -453,6 +442,7 @@ describe("startService", () => {
     const settings = {
       cwd: resolve("/workspace/services/api"),
       env: { PORT: "3000" },
+      omit: [],
       signal,
       onOutput: onHookOutput,
     };
@@ -460,6 +450,33 @@ describe("startService", () => {
       ["api:preStart", "./setup.sh", settings],
       ["api:postStart", "./check.sh", settings],
     ]);
+  });
+
+  it("should keep a variable that has no value from coming from the user's shell", async () => {
+    const config = makeConfig({
+      db: { mode: "skip" },
+      api: { env: { DB: "${{ db.url }}", KEEP: "yes" }, hooks: { preStart: "./setup.sh" } },
+    });
+    const deps = makeDeps({ buildServiceEnv });
+    const options = makeOptions({
+      serviceConfig: config.services.api,
+      config,
+      registry: buildEndpointRegistry(config),
+    });
+
+    // As when lo1 runs from something that another lo1 started.
+    process.env.LO1_SERVICE_DB_URL = "http://elsewhere";
+    const handle = await startService(options, deps).finally(() => {
+      delete process.env.LO1_SERVICE_DB_URL;
+    });
+
+    const [started] = (deps.startProcess as ReturnType<typeof mock>).mock.calls[0];
+    const [, , hook] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
+    for (const { env, omit } of [started, hook, handle]) {
+      expect(env.KEEP).toBe("yes");
+      expect(env).not.toHaveProperty("DB");
+      expect(omit).toEqual(["DB", "LO1_SERVICE_DB_URL"]);
+    }
   });
 
   it.each([

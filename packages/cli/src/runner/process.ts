@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { platform } from "node:os";
+import { inheritedEnv } from "../config/env";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { followLines } from "../output/line-buffer";
@@ -27,6 +28,8 @@ export type ProcessRunnerOptions = {
   command: string;
   cwd: string;
   env: Record<string, string>;
+  /** Variables the process mustn't get, even when lo1's own environment has them. */
+  omit?: string[];
   onOutput?: (line: OutputLine) => void;
   /**
    * Append stdout and stderr to this file, so that the process can keep running after
@@ -102,13 +105,10 @@ export function startProcess(
   options: ProcessRunnerOptions,
   spawnFn: SpawnFn = defaultSpawn,
 ): ProcessHandle {
-  debug("startProcess: command=%s cwd=%s", options.command, options.cwd);
+  // Not the command, which can have a password from a reference in it.
+  debug("startProcess: cwd=%s", options.cwd);
   const { cmd, args } = getShellArgs(options.command);
-  const mergedEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) mergedEnv[k] = v;
-  }
-  Object.assign(mergedEnv, options.env);
+  const mergedEnv = { ...inheritedEnv(options.omit), ...options.env };
 
   const isDetached = options.logFile !== undefined;
   const child = options.logFile

@@ -1,8 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AcmeConfig, WorkspaceConfig } from "@lo1/sdk";
-import { serviceAddress, type PlannedServices } from "../discovery/ports";
-import { HOST_GATEWAY } from "../discovery/registry";
+import { HOST_GATEWAY, serviceAddress, type PlannedServices } from "../discovery/ports";
 import { collectDomains } from "./domains";
 import {
   getAcmeConfig,

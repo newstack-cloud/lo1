@@ -1,8 +1,9 @@
 import { join, resolve } from "node:path";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
-import { containerName } from "../compose/plan";
+import { containerName, processEnvOf } from "../compose/plan";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
+import { fillRequired } from "../discovery/references";
 import type { EndpointRegistry } from "../discovery/registry";
 import type { PluginLifecycle } from "../plugin/lifecycle";
 import type { OutputLine } from "../runner/process";
@@ -16,7 +17,7 @@ import {
   ComposeExecError,
 } from "../runner/compose";
 import { executeHook as defaultExecuteHook } from "../hooks/executor";
-import { buildServiceEnv as defaultBuildServiceEnv } from "../discovery/registry";
+import { buildServiceEnv as defaultBuildServiceEnv, findLeftOut } from "../discovery/registry";
 import { waitForReady as defaultWaitForReady } from "../readiness/probe";
 import { readComposeHelpers } from "../compose/generate";
 import { logDir } from "../logs/writer";
@@ -36,8 +37,10 @@ export type ServiceHandle = {
   pid?: number;
   containerId?: string;
   running: boolean;
-  /** The variables that a plugin's plan set for the process, which its preStop hook gets too. */
-  plannedEnv?: Record<string, string>;
+  /** The variables the service's hooks got when it started, which its preStop hook gets too. */
+  env?: Record<string, string>;
+  /** Variables that its hooks didn't get, even if lo1's own environment has them. */
+  omit?: string[];
   stop(timeoutMs?: number): Promise<void>;
   /** Stops following the service's output without stopping the service itself. */
   releaseLogs?(): void;
@@ -106,6 +109,9 @@ export const BUILTIN_TYPES = new Set(["service", "app"]);
 
 type Runner = "process" | "compose";
 
+/** What a service's process and hooks get, and what they mustn't get from lo1's environment. */
+type Variables = { env: Record<string, string>; omit: string[] };
+
 /** A started service, plus how lo1 learns it exited when it waits on that (init tasks). */
 type StartedRunner = {
   handle: ServiceHandle;
@@ -121,10 +127,11 @@ export async function startService(
   deps: StartServiceDeps = defaultDeps,
 ): Promise<ServiceHandle> {
   const { serviceName, plugin } = options;
-  const serviceConfig = withPlannedProcess(options.serviceConfig, plugin);
+  const serviceConfig = withPlannedCommand(options);
   const runner = plugin ? plannedRunner(plugin) : selectRunner(serviceName, serviceConfig);
   debug("startService: name=%s mode=%s runner=%s", serviceName, serviceConfig.mode, runner);
 
+  const plannedEnv = processEnvOf(plugin);
   const env = deps.buildServiceEnv(
     serviceName,
     serviceConfig,
@@ -132,15 +139,18 @@ export async function startService(
     options.registry,
     options.pluginEnvVars,
     runner === "process" ? "host" : "container",
+    { plannedEnv },
   );
+  const variables = { env, omit: findLeftOut(env, serviceConfig, plannedEnv) };
 
-  const userHooks = createUserHooks(serviceConfig, env, options, deps);
+  const userHooks = createUserHooks(serviceConfig, variables, options, deps);
 
   await userHooks.preStart();
   await plugin?.beforeStart();
   await options.beforeStarting?.();
 
-  const started = await startRunner(runner, { ...options, serviceConfig }, env, deps);
+  const started = await startRunner(runner, { ...options, serviceConfig }, variables, deps);
+  Object.assign(started.handle, variables);
   // The rest of the workspace is still up after a failed restart, so the service is left for
   // the user to look into. Until `onStarted` has it, nothing else could stop it.
   let canLeaveRunning = false;
@@ -164,7 +174,7 @@ export async function startService(
 /** The shell commands that `lo1.yaml` sets for a service, each doing nothing if it isn't set. */
 function createUserHooks(
   service: ServiceConfig,
-  env: Record<string, string>,
+  variables: Variables,
   options: StartServiceOptions,
   deps: StartServiceDeps,
 ) {
@@ -173,7 +183,7 @@ function createUserHooks(
     if (!command) return;
     await deps.executeHook(`${options.serviceName}:${hook}`, command, {
       cwd: resolve(options.workspaceDir, service.path),
-      env,
+      ...variables,
       signal: options.signal,
       onOutput: options.onHookOutput,
     });
@@ -185,11 +195,11 @@ function plannedRunner({ run }: PluginLifecycle): Runner {
   return run.kind === "process" ? "process" : "compose";
 }
 
-/** Adds the process that a plugin planned, if it did. The service's own `env` wins. */
-function withPlannedProcess(service: ServiceConfig, plugin?: PluginLifecycle): ServiceConfig {
-  if (plugin?.run.kind !== "process") return service;
-  const { command, env } = plugin.run;
-  return { ...service, command, env: { ...env, ...service.env } };
+/** Adds the command that a plugin planned for the service's process, if it did. */
+function withPlannedCommand(options: StartServiceOptions): ServiceConfig {
+  const { serviceConfig, plugin, registry } = options;
+  if (plugin?.run.kind !== "process") return serviceConfig;
+  return { ...serviceConfig, command: fillRequired(registry, plugin.run.command, "host") };
 }
 
 /** Whether a service runs an image or a Compose file of its own. */
@@ -221,11 +231,11 @@ export function selectRunner(serviceName: string, serviceConfig: ServiceConfig):
 async function startRunner(
   runner: Runner,
   options: StartServiceOptions,
-  env: Record<string, string>,
+  variables: Variables,
   deps: StartServiceDeps,
 ): Promise<StartedRunner> {
   return runner === "process"
-    ? startWithProcess(options, env, deps)
+    ? startWithProcess(options, variables, deps)
     : startWithCompose(options, deps);
 }
 
@@ -291,7 +301,7 @@ async function waitForReadiness(
 
 function startWithProcess(
   options: StartServiceOptions,
-  env: Record<string, string>,
+  variables: Variables,
   deps: StartServiceDeps,
 ): StartedRunner {
   const { serviceName, serviceConfig } = options;
@@ -304,7 +314,7 @@ function startWithProcess(
     serviceName,
     command: serviceConfig.command,
     cwd: resolve(options.workspaceDir, serviceConfig.path),
-    env,
+    ...variables,
     onOutput: options.onOutput,
     logFile: options.detached
       ? join(logDir(options.workspaceDir), `${serviceName}.log`)
@@ -316,7 +326,6 @@ function startWithProcess(
       serviceName,
       type: "process",
       pid: handle.pid,
-      ...(options.plugin?.run.kind === "process" && { plannedEnv: options.plugin.run.env ?? {} }),
       get running() {
         return handle.running;
       },

@@ -211,9 +211,9 @@ describe("stopWorkspace", () => {
           deps,
         );
 
-        const [, , { env }] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
+        const [, , { env, omit }] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
         expect(deps.composeDown).toHaveBeenCalled();
-        return { env, events };
+        return { env, omit, events };
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -233,15 +233,17 @@ describe("stopWorkspace", () => {
         serviceName: "search",
         type: "process",
         running: true,
-        plannedEnv: { KEY: "started with" },
+        env: { KEY: "started with" },
+        omit: ["DB"],
         stop: async () => {},
       };
 
-      const { env, events } = await stopSearch(`throw new Error("not needed");`, {
+      const { env, omit, events } = await stopSearch(`throw new Error("not needed");`, {
         handles: [handle],
       });
 
       expect(env.KEY).toBe("started with");
+      expect(omit).toEqual(["DB"]);
       expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
     });
 
@@ -265,6 +267,127 @@ describe("stopWorkspace", () => {
       expect(events).toContainEqual({
         kind: "error",
         message: expect.stringMatching(/runs without.*took longer than/),
+      });
+    });
+  });
+
+  describe("a preStop hook that refers to a plugin's service", () => {
+    /** Stops `api` as `lo1 down` does, with only `lo1.yaml` and the state file to go by. */
+    async function stopApi(plugin: string, state: Partial<WorkspaceState> = {}) {
+      const dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-stop-")));
+      try {
+        await writeFile(join(dir, "box.mjs"), plugin);
+        const service = { path: ".", mode: "dev" as const, initTask: false };
+        const events: OrchestratorEvent[] = [];
+        const ports = { main: { container: "db", port: 5432, hostPort: 15432 } };
+        const deps = makeDeps({
+          loadConfig: async () => ({
+            version: "1",
+            name: "shop",
+            plugins: { box: "./box.mjs" },
+            services: {
+              db: { ...service, type: "box", dependsOn: [] },
+              cache: { ...service, type: "service", port: 6379, scheme: "redis", dependsOn: [] },
+              api: {
+                ...service,
+                type: "service",
+                dependsOn: ["db"],
+                hooks: { preStop: "./save.sh" },
+                env: { DB: "${{ db.url }}", CACHE: "${{ cache.url }}" },
+              },
+            },
+          }),
+          readState: async () => ({
+            ...sampleState,
+            workspaceDir: dir,
+            services: { api: { runner: "process" } },
+            plannedServices: {
+              db: { kind: "containers", containers: ["db"], ports, setsUrl: true },
+            },
+            ...state,
+          }),
+        });
+
+        await stopWorkspace({ workspaceDir: dir, onEvent: (event) => events.push(event) }, deps);
+
+        const [, , { env, omit }] = (deps.executeHook as ReturnType<typeof mock>).mock.calls[0];
+        expect(deps.composeDown).toHaveBeenCalled();
+        return { env, omit, errors: events.filter(({ kind }) => kind === "error") };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    it("should ask the plugin again for the outputs", async () => {
+      const { env, errors } = await stopApi(`export default () => ({
+        api: 1,
+        plan: () => ({
+          run: { kind: "containers", containers: { main: { image: "db:1" } } },
+          outputs: (from) => ({ url: "box://" + from.address().host + ":" + from.address().port }),
+        }),
+      });`);
+
+      expect(env).toMatchObject({
+        DB: "box://localhost:15432",
+        LO1_SERVICE_DB_URL: "box://localhost:15432",
+        CACHE: "redis://localhost:6379",
+      });
+      expect(errors).toEqual([]);
+    });
+
+    it("should leave out what refers to a service that --services left out", async () => {
+      const { env, omit, errors } = await stopApi(`throw new Error("not needed");`, {
+        plannedServices: {},
+        leftOut: ["db", "cache"],
+      });
+
+      expect(env).not.toHaveProperty("CACHE");
+      expect(env).not.toHaveProperty("LO1_SERVICE_CACHE_URL");
+      expect(omit).toEqual(["DB", "CACHE"]);
+      expect(errors).toContainEqual({
+        kind: "error",
+        message: 'The preStop hook of "api" runs without CACHE: "cache" is skipped',
+      });
+    });
+
+    it("should use the mode that the workspace was started with", async () => {
+      const { env } = await stopApi(`throw new Error("not needed");`, {
+        modeOverride: "container",
+        services: { api: { runner: "compose" } },
+      });
+
+      expect(env.CACHE).toBe("redis://cache:6379");
+    });
+
+    it.each([
+      ["can't be loaded", `throw new Error("no such file");`],
+      [
+        "can't give its outputs",
+        `export default () => ({
+          api: 1,
+          plan: () => ({
+            run: { kind: "containers", containers: { main: { image: "db:1" } } },
+            outputs: () => { throw new Error("no such file"); },
+          }),
+        });`,
+      ],
+    ])("should leave out what it can't work out when a plugin %s", async (_case, plugin) => {
+      // As when lo1 runs from something that another lo1 started.
+      process.env.LO1_SERVICE_DB_URL = "box://elsewhere";
+      process.env.LO1_SERVICE_CACHE_URL = "redis://elsewhere";
+      const { env, omit, errors } = await stopApi(plugin).finally(() => {
+        delete process.env.LO1_SERVICE_DB_URL;
+        delete process.env.LO1_SERVICE_CACHE_URL;
+      });
+
+      expect(env.DB).toBeUndefined();
+      expect(omit).toEqual(["DB", "LO1_SERVICE_DB_URL"]);
+      // Not lo1's own either, since `http://` would be wrong.
+      expect(env.LO1_SERVICE_DB_URL).toBeUndefined();
+      expect(env.CACHE).toBe("redis://localhost:6379");
+      expect(errors).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/preStop hook of "api" runs without DB: .*no such file/s),
       });
     });
   });

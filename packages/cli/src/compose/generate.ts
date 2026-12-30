@@ -3,13 +3,25 @@ import { join, resolve, win32 } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
 import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
-import { serviceAddress, toPlannedServices, type PlannedServices } from "../discovery/ports";
-import { buildEndpointRegistry, buildServiceEnv } from "../discovery/registry";
+import { serviceAddress, toPlannedServices } from "../discovery/ports";
+import { fillReferences, fillRequired, fillVariables } from "../discovery/references";
+import {
+  buildEndpointRegistry,
+  buildServiceEnv,
+  type EndpointRegistry,
+} from "../discovery/registry";
 import { ACME_DOCKERFILE, acmeEnvironment, getAcmeConfig, proxyImageTag } from "../tls/acme";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { replaceFile } from "../files";
-import { toComposeServices, type PlannedComposeService, type ServicePlans } from "./plan";
+import {
+  escapeDollars,
+  mapContainerTexts,
+  plannedEnvOf,
+  toComposeServices,
+  type PlannedComposeService,
+  type ServicePlans,
+} from "./plan";
 
 const debug = createLog("compose");
 
@@ -80,14 +92,11 @@ export function generateCompose(
   const pluginEnvVars: Record<string, string> = {};
   const infraServices: string[] = [];
 
-  const envFor = containerEnvBuilder(
-    config,
-    pluginEnvVars,
-    toPlannedServices(plans, config.services),
-  );
+  const registry = buildEndpointRegistry(config, toPlannedServices(plans, config.services), plans);
+  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
   const appServices = [
     ...addContainerServices(doc, config, plans, envFor),
-    ...addPlannedServices(doc, config, plans, envFor),
+    ...addPlannedServices(doc, registry, plans, envFor),
   ];
 
   if (config.proxy?.enabled !== false) {
@@ -115,8 +124,8 @@ type ReplaceContainersOptions = {
   config: WorkspaceConfig;
   workspaceDir: string;
   pluginEnvVars: Record<string, string>;
-  /** Where every service in the workspace listens, for the containers' environment. */
-  plannedServices: PlannedServices;
+  /** Every service in the workspace, for the containers' environment. */
+  registry: EndpointRegistry;
 };
 
 /**
@@ -126,12 +135,12 @@ type ReplaceContainersOptions = {
 export async function replacePlannedContainers(
   name: string,
   plan: ServicePlan,
-  { config, workspaceDir, pluginEnvVars, plannedServices }: ReplaceContainersOptions,
+  { config, workspaceDir, pluginEnvVars, registry }: ReplaceContainersOptions,
 ): Promise<string> {
   const yaml = await readFile(join(workspaceDir, ".lo1", COMPOSE_FILE), "utf-8");
   const doc = parseYaml(yaml) as ComposeDocument;
-  const envFor = containerEnvBuilder(config, pluginEnvVars, plannedServices);
-  addPlannedServices(doc, config, new Map([[name, plan]]), envFor);
+  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
+  addPlannedServices(doc, registry, new Map([[name, plan]]), envFor);
   return serializeCompose(doc);
 }
 
@@ -140,20 +149,28 @@ export function usesComposeFile(service: ServiceConfig): boolean {
   return Boolean(service.compose) && service.mode === "container";
 }
 
-type ContainerEnvBuilder = (name: string, service: ServiceConfig) => Record<string, string>;
+type ContainerEnvBuilder = (
+  name: string,
+  service: ServiceConfig,
+  plannedEnv?: Record<string, string>,
+) => Record<string, string>;
 
 /**
  * Builds the environment lo1 gives a service it runs in a container: discovery
- * variables for every other service, plugin variables, then the service's own env.
+ * variables for every other service, plugin variables, what a plan sets, then the
+ * service's own env. Compose expands `$` in these values. Only the text of the service's
+ * own env may use that, so `$` is escaped in the rest.
  */
 export function containerEnvBuilder(
   config: WorkspaceConfig,
   pluginEnvVars: Record<string, string>,
-  planned: PlannedServices = {},
+  registry: EndpointRegistry,
 ): ContainerEnvBuilder {
-  const registry = buildEndpointRegistry(config, planned);
-  return (name, service) =>
-    buildServiceEnv(name, service, config, registry, pluginEnvVars, "container");
+  return (name, service, plannedEnv) =>
+    buildServiceEnv(name, service, config, registry, pluginEnvVars, "container", {
+      plannedEnv,
+      escape: escapeDollars,
+    });
 }
 
 const GATEWAY_HOST = "host.docker.internal";
@@ -231,20 +248,26 @@ function addContainerServices(
  */
 function addPlannedServices(
   doc: ComposeDocument,
-  config: WorkspaceConfig,
+  registry: EndpointRegistry,
   plans: ServicePlans,
   envFor: ContainerEnvBuilder,
 ): string[] {
+  const { config } = registry;
   const names: string[] = [];
   const extraHosts = hostGatewayEntries();
 
-  for (const [name, { run }] of plans) {
-    if (run.kind !== "containers") continue;
+  for (const [name, plan] of plans) {
+    if (plan.run.kind !== "containers") continue;
 
+    const run = mapContainerTexts(plan.run, {
+      text: (text) => fillRequired(registry, text, "container"),
+      environment: (environment) =>
+        fillVariables(environment, (text, options) =>
+          fillReferences(registry, text, "container", options),
+        ),
+    });
     const { services, volumes } = toComposeServices(name, run);
-    const main = services[name];
-    const service = config.services[name];
-    main.environment = envFor(name, { ...service, env: { ...main.environment, ...service.env } });
+    services[name].environment = envFor(name, config.services[name], plannedEnvOf(plan));
 
     for (const [containerName, container] of Object.entries(services)) {
       doc.services[containerName] = {
@@ -522,11 +545,11 @@ export async function preprocessServiceComposeFiles(
   config: WorkspaceConfig,
   workspaceDir = ".",
   pluginEnvVars: Record<string, string> = {},
-  planned: PlannedServices = {},
+  registry = buildEndpointRegistry(config),
 ): Promise<void> {
   const lo1Dir = join(workspaceDir, ".lo1");
   await mkdir(lo1Dir, { recursive: true });
-  const envFor = containerEnvBuilder(config, pluginEnvVars, planned);
+  const envFor = containerEnvBuilder(config, pluginEnvVars, registry);
 
   for (const [name, service] of Object.entries(config.services)) {
     if (!service.compose || !usesComposeFile(service)) continue;

@@ -53,7 +53,9 @@ export function serviceUrl(
   const address = service && serviceAddress(name, service, planned);
   if (!address || service.initTask) return undefined;
 
-  if (config.proxy?.enabled === false) return `http://localhost:${address.hostPort}`;
+  if (config.proxy?.enabled === false) {
+    return `${service.scheme ?? "http"}://localhost:${address.hostPort}`;
+  }
 
   const tls = config.proxy?.tls?.enabled === true;
   const suffix = tls

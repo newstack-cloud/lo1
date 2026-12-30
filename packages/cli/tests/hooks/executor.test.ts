@@ -75,6 +75,21 @@ describe("executeHook", () => {
     expect(opts.env["PATH"]).toBeDefined();
   });
 
+  it("should leave out a variable in omit that lo1's own environment has", async () => {
+    const spawnFn = makeSpawnFn(0);
+    const options = { cwd: "/app", env: {}, omit: ["LO1_TEST_OMITTED"] };
+    process.env.LO1_TEST_OMITTED = "from the shell";
+    try {
+      await executeHook("preStop", "echo hello", options, spawnFn);
+    } finally {
+      delete process.env.LO1_TEST_OMITTED;
+    }
+
+    const [, , { env }] = (spawnFn as ReturnType<typeof mock>).mock.calls[0];
+    expect(env.PATH).toBeDefined();
+    expect(env.LO1_TEST_OMITTED).toBeUndefined();
+  });
+
   it("should resolve on exit code 0", async () => {
     const spawnFn = makeSpawnFn(0);
 

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { loadWorkspaceEnv } from "../../src/config/env";
+import { inheritedEnv, loadWorkspaceEnv } from "../../src/config/env";
 
 describe("loadWorkspaceEnv", () => {
   let dir: string;
@@ -41,5 +41,17 @@ describe("loadWorkspaceEnv", () => {
 
     expect(await loadWorkspaceEnv(dir, env)).toEqual([]);
     expect(env).toEqual({});
+  });
+});
+
+describe("inheritedEnv", () => {
+  const env = { PATH: "/bin", DB: "from the shell", UNSET: undefined };
+
+  it.each<[NodeJS.Platform, string[], Record<string, string>]>([
+    ["linux", ["DB"], { PATH: "/bin" }],
+    ["linux", ["Db"], { PATH: "/bin", DB: "from the shell" }],
+    ["win32", ["Db"], { PATH: "/bin" }],
+  ])("should leave out variables as %s compares their names: %p", (os, omit, expected) => {
+    expect(inheritedEnv(omit, env, os)).toEqual(expected);
   });
 });
