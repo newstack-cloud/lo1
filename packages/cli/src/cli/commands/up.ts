@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { platform } from "node:os";
 import { startWorkspace } from "../../orchestrator/start";
 import { hydrateHandles, stopHostProcesses, stopWorkspace } from "../../orchestrator/stop";
@@ -224,7 +225,7 @@ export function startWatching(
   const reload = async (name: string) => {
     // `lo1 down` in another terminal may have stopped everything since.
     const state = await requireRunningWorkspace(workspaceDir);
-    records.set(name, createServiceRecord(workspaceDir, name, state.services[name]));
+    records.set(name, createServiceRecord(workspaceDir, name, state));
     const latest = await loadRestartConfig([name], workspaceDir, modeOverride);
     const config = await untilInterrupted(
       resolvePluginSettings(latest, result.plugins, workspaceDir, [name]),
@@ -316,6 +317,7 @@ export const upCommand = new Command("up")
     try {
       result = await startWorkspace({
         workspaceDir,
+        runId: randomUUID(),
         serviceFilter,
         modeOverride,
         detached,

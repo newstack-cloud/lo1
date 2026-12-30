@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Plugin, WorkspaceConfig } from "@lo1/sdk";
 import { createLog } from "../debug";
 
@@ -34,7 +36,7 @@ import { execInContainer } from "../runner/exec";
 import { startService as defaultStartService } from "./service";
 import { writeState as defaultWriteState } from "./state";
 import { loadWorkspace, OrchestratorError, type LoadedWorkspace } from "./load";
-import { hydrateHandles } from "./stop";
+import { hydrateHandles, isReplaced } from "./stop";
 import { findPortConflicts, PortConflictError } from "../doctor/ports";
 import type {
   OrchestratorDeps,
@@ -44,6 +46,7 @@ import type {
   PhaseTiming,
   OrchestratorEvent,
   ServiceState,
+  WorkspaceState,
 } from "./types";
 import type { ComposeContext, ServiceHandle } from "./service";
 
@@ -138,7 +141,8 @@ export async function startWorkspace(
   checkAborted(options.signal);
   options.onLoaded?.();
 
-  await cleanupStaleWorkspace(deps, workspaceDir, emit);
+  const runId = options.runId ?? randomUUID();
+  await cleanupStaleWorkspace(deps, workspaceDir, runId, emit);
   await deps.initLogDir(workspaceDir);
 
   // Checked once the previous run has stopped, since it may hold the same ports.
@@ -152,6 +156,7 @@ export async function startWorkspace(
 
   // Write state early so teardown can find the compose project on failure.
   const baseState = {
+    runId,
     workspaceName: config.name,
     projectName: composeResult.projectName,
     fileArgs: composeResult.fileArgs,
@@ -164,6 +169,7 @@ export async function startWorkspace(
     ...(Object.keys(plannedServices).length > 0 && { plannedServices }),
   };
   await deps.writeState({ ...baseState, ready: false }, workspaceDir);
+  const saveServices = createStateSaver(deps, baseState);
 
   debug("startWorkspace: starting compose phases");
   const infraLogs = await startInfrastructure(
@@ -214,9 +220,7 @@ export async function startWorkspace(
     pluginEnvVars: composeResult.pluginEnvVars,
     workspaceDir,
     compose: composeContext,
-    processes: createProcessRecord((services) =>
-      deps.writeState({ ...baseState, services, ready: false }, workspaceDir),
-    ),
+    processes: createProcessRecord((services) => saveServices(services, { ready: false })),
     onServiceReady: options.onServiceReady,
     detached: options.detached === true,
     signal: options.signal,
@@ -224,10 +228,7 @@ export async function startWorkspace(
     emit,
   });
 
-  await deps.writeState(
-    { ...baseState, services: buildServiceState(handles), ready: true },
-    workspaceDir,
-  );
+  await saveServices(buildServiceState(handles), { ready: true });
   await runWorkspaceHook({ hookName: "postSetup", ...hookCtx });
   timer.mark("services", true);
 
@@ -283,16 +284,27 @@ function createPhaseTimer() {
 async function cleanupStaleWorkspace(
   deps: OrchestratorDeps,
   workspaceDir: string,
+  runId: string,
   emit: (event: OrchestratorEvent) => void,
 ): Promise<void> {
   const existingState = await deps.readState(workspaceDir);
   if (!existingState) return;
 
   emit({ kind: "phase", phase: "Cleaning up previous workspace run" });
+  // From here on it's this run's to stop, so the `lo1 up` that started it leaves it alone.
+  await deps.writeState({ ...existingState, runId }, workspaceDir);
   const staleHandles = hydrateHandles(existingState);
   for (const handle of staleHandles) {
     await handle.stop();
   }
+
+  // Another run can only have taken over if `lo1 down` went ahead without this one.
+  if (await isReplaced(deps.readState, workspaceDir, runId)) {
+    throw new OrchestratorError("Another lo1 up has started this workspace");
+  }
+
+  // If the rest fails, nothing should stop them again: something else could have their pids.
+  await deps.writeState({ ...existingState, runId, services: {} }, workspaceDir);
   await deps.composeDown({
     projectName: existingState.projectName,
     fileArgs: existingState.fileArgs,
@@ -403,6 +415,33 @@ export function buildServiceState(handles: ServiceHandle[]): Record<string, Serv
     };
   }
   return services;
+}
+
+/** Saves a starting run's services over what it has already saved. */
+function createStateSaver(
+  deps: Pick<OrchestratorDeps, "readState" | "writeState">,
+  baseState: WorkspaceState,
+) {
+  const { runId, workspaceDir } = baseState;
+  let lastSaved = baseState.services;
+
+  const save = async (services: Record<string, ServiceState>, ready: boolean) => {
+    const current = await deps.readState(workspaceDir);
+    // `lo1 down` has gone ahead without this run, and another `lo1 up` may have started since.
+    if (!current || current.runId !== runId) return;
+
+    // A hook can run `lo1 restart`, which records a process that this run doesn't know about.
+    const restarted = Object.entries(current.services).filter(
+      ([name, service]) => !isDeepStrictEqual(service, lastSaved[name]),
+    );
+    await deps.writeState(
+      { ...baseState, services: { ...services, ...Object.fromEntries(restarted) }, ready },
+      workspaceDir,
+    );
+    lastSaved = services;
+  };
+  return (services: Record<string, ServiceState>, { ready }: { ready: boolean }) =>
+    save(services, ready);
 }
 
 type ProcessRecord = ReturnType<typeof createProcessRecord>;

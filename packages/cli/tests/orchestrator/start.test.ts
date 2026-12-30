@@ -34,6 +34,15 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
   };
 }
 
+/** Keeps what's written in memory, starting from the state of a previous run if there is one. */
+function fakeStateFile(state: WorkspaceState | null = null) {
+  return {
+    readState: mock(async () => state),
+    writeState: mock(async (next: WorkspaceState) => void (state = next)),
+    removeState: mock(async () => void (state = null)),
+  };
+}
+
 function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
   const config = makeConfig();
   return {
@@ -98,9 +107,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
       Promise.resolve({ exitCode: 0, hookName: _name }),
     ),
     trustCaddyCa: mock(() => Promise.resolve()),
-    readState: mock(() => Promise.resolve(null)),
-    writeState: mock(() => Promise.resolve()),
-    removeState: mock(() => Promise.resolve()),
+    ...fakeStateFile(),
     findPortConflicts: mock(() => Promise.resolve([])),
     initLogDir: mock(() => Promise.resolve()),
     ...overrides,
@@ -591,7 +598,7 @@ describe("startWorkspace", () => {
       },
     };
     const deps = makeDeps({
-      readState: mock(() => Promise.resolve(staleState)),
+      ...fakeStateFile(staleState),
     });
 
     await startWorkspace({}, deps);
@@ -854,10 +861,14 @@ describe("startWorkspace", () => {
           await new Promise((resolve) => setTimeout(resolve, 1));
           calls.push(name);
         });
+      const file = fakeStateFile(previous);
       const deps = makeDeps({
-        readState: mock(() => Promise.resolve(previous)),
+        ...file,
         composeDown: record("composeDown"),
-        removeState: record("removeState"),
+        removeState: mock(async () => {
+          await file.removeState();
+          calls.push("removeState");
+        }),
         initLogDir: record("initLogDir"),
         findPortConflicts: mock(async () => {
           calls.push("findPortConflicts");
@@ -879,7 +890,7 @@ describe("startWorkspace", () => {
     it("should keep its state and logs when stopping it fails", async () => {
       const onLoaded = mock(() => {});
       const deps = makeDeps({
-        readState: mock(() => Promise.resolve(previous)),
+        ...fakeStateFile(previous),
         composeDown: mock(() => Promise.reject(new Error("docker is not running"))),
       });
 
@@ -890,6 +901,60 @@ describe("startWorkspace", () => {
       expect(deps.removeState).not.toHaveBeenCalled();
       expect(deps.initLogDir).not.toHaveBeenCalled();
     });
+  });
+
+  it("should not have the previous run's processes stopped again if cleaning up fails", async () => {
+    const api = { runner: "process" as const, pid: 99_999_999 };
+    const file = fakeStateFile({
+      workspaceName: "my-platform",
+      projectName: "lo1-my-platform",
+      fileArgs: [],
+      workspaceDir: ".",
+      services: { api },
+    });
+    const deps = makeDeps({
+      ...file,
+      composeDown: mock(() => Promise.reject(new Error("docker is not running"))),
+    });
+
+    await expect(startWorkspace({}, deps)).rejects.toThrow("docker is not running");
+
+    expect((await file.readState())?.services).toEqual({});
+  });
+
+  it("should leave a newer run's containers alone if it took over during the cleanup", async () => {
+    const newer = { workspaceName: "my-platform", projectName: "lo1-my-platform", fileArgs: [], workspaceDir: ".", services: {} };
+    const file = fakeStateFile({ ...newer, runId: "previous-run" });
+    const deps = makeDeps({
+      ...file,
+      // Suspended just after making the previous run its own, while another lo1 up started.
+      writeState: mock(() => file.writeState({ ...newer, runId: "newer-run" })),
+    });
+
+    await expect(startWorkspace({ runId: "this-run" }, deps)).rejects.toThrow("Another lo1 up");
+
+    expect(deps.composeDown).not.toHaveBeenCalled();
+    expect((await file.readState())?.runId).toBe("newer-run");
+  });
+
+  it("should make a previous run its own before stopping it", async () => {
+    const file = fakeStateFile({
+      runId: "previous-run",
+      workspaceName: "my-platform",
+      projectName: "lo1-my-platform",
+      fileArgs: [],
+      workspaceDir: ".",
+      services: {},
+    });
+    let runId: string | undefined;
+    const deps = makeDeps({
+      ...file,
+      composeDown: mock(async () => void (runId = (await file.readState())?.runId)),
+    });
+
+    await startWorkspace({ runId: "this-run" }, deps);
+
+    expect(runId).toBe("this-run");
   });
 
   it("should skip cleanup when no stale state exists", async () => {
@@ -907,6 +972,13 @@ describe("startWorkspace", () => {
   });
 
   describe("while it's starting", () => {
+    const previousRun: WorkspaceState = {
+      workspaceName: "my-platform",
+      projectName: "lo1-my-platform",
+      fileArgs: [],
+      workspaceDir: ".",
+      services: {},
+    };
     const states = (deps: OrchestratorDeps) =>
       (deps.writeState as ReturnType<typeof mock>).mock.calls.map(
         ([state]: WorkspaceState[]) => [state.ready, state.services] as const,
@@ -992,10 +1064,13 @@ describe("startWorkspace", () => {
 
     it("should still save what's running after an earlier write failed", async () => {
       let writes = 0;
+      const file = fakeStateFile();
       const deps = makeDeps({
-        writeState: mock(async () => {
+        ...file,
+        writeState: mock(async (state: WorkspaceState) => {
           writes += 1;
           if (writes === 2) throw new Error("disk full");
+          await file.writeState(state);
         }),
         startService: mock(async ({ serviceName, onStarted }) => {
           const handle = fakeProcess(serviceName, 101);
@@ -1011,6 +1086,76 @@ describe("startWorkspace", () => {
 
       expect(states(deps).at(-1)).toEqual([false, {}]);
       expect(writes).toBe(3);
+    });
+
+    it("should not keep a finished init task that it failed to remove at first", async () => {
+      const config = makeConfig();
+      config.services.api.initTask = true;
+      const file = fakeStateFile();
+      let writes = 0;
+      const deps = makeDeps({
+        ...file,
+        loadConfig: mock(async () => config),
+        writeState: mock(async (state: WorkspaceState) => {
+          writes += 1;
+          if (writes === 3) throw new Error("disk full");
+          await file.writeState(state);
+        }),
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = fakeProcess(serviceName, 101);
+          await onStarted?.(handle);
+          await handle.stop();
+          return handle;
+        }),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("disk full");
+
+      expect(writes).toBe(4);
+      expect((await file.readState())?.services).toEqual({});
+    });
+
+    it("should keep the process of a restart that a hook ran", async () => {
+      const file = fakeStateFile();
+      const restarted = { runner: "process" as const, pid: 201 };
+      const deps = makeDeps({
+        ...file,
+        startService: mock(async ({ serviceName, onStarted }) => {
+          const handle = fakeProcess(serviceName, serviceName === "api" ? 101 : 102);
+          if (serviceName === "web") {
+            const state = (await file.readState())!;
+            await file.writeState({ ...state, services: { ...state.services, api: restarted } });
+          }
+          await onStarted?.(handle);
+          return handle;
+        }),
+      });
+
+      await startWorkspace({}, deps);
+
+      const web = { runner: "process" as const, pid: 102 };
+      expect((await file.readState())?.services).toEqual({ api: restarted, web });
+    });
+
+    it.each([
+      ["a newer run's state", { ...previousRun, runId: "newer-run" }],
+      ["no state, as lo1 down leaves it", null],
+    ])("should leave %s alone when it went ahead without this", async (_case, state) => {
+      const file = fakeStateFile();
+      const deps = makeDeps({
+        ...file,
+        startService: mock(async ({ serviceName, onStarted }) => {
+          if (state) await file.writeState(state);
+          else await file.removeState();
+          const handle = fakeProcess(serviceName, 101);
+          await onStarted?.(handle);
+          return handle;
+        }),
+      });
+
+      await startWorkspace({}, deps);
+
+      expect(await file.readState()).toEqual(state);
     });
 
     it("should stop following the logs of what it leaves for its caller to stop", async () => {

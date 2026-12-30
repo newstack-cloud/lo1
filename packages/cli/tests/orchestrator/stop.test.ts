@@ -377,6 +377,81 @@ describe("stopWorkspace", () => {
     }
   });
 
+  it("should stop what the workspace's preStop hook has restarted", async () => {
+    const hooks = { preStop: "lo1 restart db" };
+    let state = sampleState;
+    const exec = mock(() => Promise.resolve({ stdout: "", stderr: "" }));
+    const deps = makeDeps({
+      loadConfig: mock(() => Promise.resolve({ version: "1" as const, name: "my-platform", services: {}, hooks })),
+      readState: mock(async () => state),
+      executeHook: mock(async (hookName: string) => {
+        const restarted = { runner: "container" as const, containerId: "restarted" };
+        state = { ...sampleState, services: { db: restarted } };
+        return { exitCode: 0, hookName };
+      }),
+      exec,
+    });
+
+    await stopWorkspace({ workspaceDir: "/workspace" }, deps);
+
+    expect(exec).toHaveBeenCalledWith("docker", ["stop", "-t", "10", "restarted"]);
+  });
+
+  it("should leave a run alone that started during the workspace's preStop hook", async () => {
+    const hooks = { preStop: "sleep 60" };
+    let state: WorkspaceState = { ...sampleState, runId: "this-run", services: {} };
+    const exec = mock(() => Promise.resolve({ stdout: "", stderr: "" }));
+    const deps = makeDeps({
+      loadConfig: mock(() => Promise.resolve({ version: "1" as const, name: "my-platform", services: {}, hooks })),
+      readState: mock(async () => state),
+      executeHook: mock(async (hookName: string) => {
+        const newer = { runner: "container" as const, containerId: "newer" };
+        state = { ...sampleState, runId: "newer-run", services: { db: newer } };
+        return { exitCode: 0, hookName };
+      }),
+      exec,
+    });
+    const stopped: string[] = [];
+    const own = (serviceName: string, type: ServiceHandle["type"]): ServiceHandle => ({
+      serviceName,
+      type,
+      running: true,
+      stop: async () => void stopped.push(serviceName),
+    });
+
+    await stopWorkspace({ workspaceDir: "/workspace" }, deps);
+    state = { ...sampleState, runId: "this-run", services: {} };
+    const handles = [own("api", "process"), own("db", "compose")];
+    await stopWorkspace({ workspaceDir: "/workspace", handles }, deps);
+
+    expect(exec).not.toHaveBeenCalled();
+    expect(stopped).toEqual(["api"]);
+    expect(deps.composeDown).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["before removing infrastructure", 0],
+    ["while removing infrastructure", 1],
+  ])("should leave a run alone that started %s", async (_case, removals) => {
+    const newer = { ...sampleState, runId: "newer-run", services: {} };
+    let state = { ...sampleState, runId: "this-run", services: {} };
+    const composeDown = mock(async () => void (state = newer));
+    const handle: ServiceHandle = {
+      serviceName: "api",
+      type: "process",
+      running: true,
+      stop: async () => {
+        if (removals === 0) state = newer;
+      },
+    };
+    const deps = makeDeps({ readState: mock(async () => state), composeDown });
+
+    await stopWorkspace({ workspaceDir: "/workspace", handles: [handle] }, deps);
+
+    expect(composeDown).toHaveBeenCalledTimes(removals);
+    expect(deps.removeState).not.toHaveBeenCalled();
+  });
+
   it("should skip process handles that have already exited", async () => {
     const finished: ServiceHandle = {
       serviceName: "migrate",

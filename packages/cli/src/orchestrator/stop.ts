@@ -149,13 +149,34 @@ export async function stopHostProcesses(
   const processes = [...handles, ...recorded].filter(({ type }) => type === "process");
   await Promise.all(processes.map((handle) => handle.stop()));
 
-  // Read again, as `lo1 restart` may have recorded a new process while the old ones stopped.
+  // Read again, as what `lo1 restart` recorded while the old ones stopped has to be kept.
   const latest = await defaultReadState(workspaceDir);
   if (!latest) return;
   const remaining = Object.entries(latest.services).filter(
     ([, { runner, pid }]) => runner !== "process" || (pid !== undefined && isTreeAlive(pid)),
   );
   await writeState({ ...latest, services: Object.fromEntries(remaining) }, workspaceDir);
+}
+
+export const REPLACED_MESSAGE = "Another lo1 up has replaced this run";
+
+/**
+ * Whether another run has the workspace now. That's only possible for a lo1 that was suspended
+ * part-way: `lo1 down` went ahead without it, and `lo1 up` ran again before it was resumed.
+ */
+export async function isReplaced(
+  readState: StopDeps["readState"],
+  workspaceDir: string,
+  runId: string | undefined,
+): Promise<boolean> {
+  const state = await readState(workspaceDir);
+  return state !== null && state.runId !== runId;
+}
+
+/** Stops the host processes that this lo1 started, whatever has become of the rest of its run. */
+export async function stopOwnProcesses(handles: ServiceHandle[] = []): Promise<void> {
+  const running = handles.filter(({ type, running }) => type === "process" && running);
+  await Promise.all(running.map((handle) => handle.stop()));
 }
 
 type StopServicesContext = Omit<
@@ -299,12 +320,30 @@ export async function stopWorkspace(
 
   if (config) await runWorkspacePreStop(config, servicesContext);
 
+  // Read again, as the hook could have run `lo1 restart`, which records a new process.
+  const latest = (await deps.readState(workspaceDir)) ?? state;
+  if (latest.runId !== state.runId) {
+    emit({ kind: "phase", phase: REPLACED_MESSAGE });
+    await stopOwnProcesses(options.handles);
+    return;
+  }
+
   const handles = options.handles
-    ? [...options.handles, ...untrackedProcessHandles(state, options.handles, deps.exec)]
-    : hydrateHandles(state, deps.exec);
+    ? [...options.handles, ...untrackedProcessHandles(latest, options.handles, deps.exec)]
+    : hydrateHandles(latest, deps.exec);
   debug("stopWorkspace: %d handles to stop", handles.length);
 
   await stopServiceHandles(handles, servicesContext);
+
+  // Read again, as a service's preStop hook can have restarted one that had already been stopped.
+  const recorded = (await deps.readState(workspaceDir)) ?? latest;
+  if (recorded.runId !== state.runId) {
+    emit({ kind: "phase", phase: REPLACED_MESSAGE });
+    return;
+  }
+
+  const restarted = untrackedProcessHandles(recorded, handles, deps.exec);
+  await Promise.all(restarted.map((handle) => handle.stop()));
 
   const phase = options.clean
     ? "Removing infrastructure (volumes + orphans)"
@@ -318,7 +357,9 @@ export async function stopWorkspace(
   });
   await deps.removeNetwork(state.projectName, networkId(state.workspaceName));
 
-  await deps.removeState(workspaceDir);
+  if (!(await isReplaced(deps.readState, workspaceDir, state.runId))) {
+    await deps.removeState(workspaceDir);
+  }
   emit({ kind: "phase", phase: "Stopped" });
 }
 
