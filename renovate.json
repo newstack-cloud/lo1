@@ -1,8 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "platformAutomerge is off so that Renovate itself waits for the checks to pass: main has no required checks for GitHub's auto-merge to wait for.",
+  "description": [
+    "platformAutomerge is off so that Renovate itself waits for every check, not only the ones main requires.",
+    "rebaseWhen replaces the preset's \"conflicted\", because main only accepts pull requests that are up to date with it."
+  ],
   "extends": ["github>newstack-cloud/renovate-config"],
   "platformAutomerge": false,
+  "rebaseWhen": "auto",
   "packageRules": [
     {
       "description": "release-please linked-versions sets these versions.",
