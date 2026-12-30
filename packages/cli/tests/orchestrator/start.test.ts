@@ -946,13 +946,14 @@ describe("startWorkspace", () => {
       ]);
     });
 
-    it("should leave stopped processes out of the saved state when a service fails", async () => {
+    it("should leave a process that failed out of the saved state", async () => {
       const deps = makeDeps({
         startService: mock(async ({ serviceName, onStarted }) => {
-          if (serviceName === "web") throw new Error("no port");
-          const handle = fakeProcess(serviceName, 101);
+          const handle = fakeProcess(serviceName, serviceName === "api" ? 101 : 102);
           await onStarted?.(handle);
-          return handle;
+          if (serviceName === "api") return handle;
+          await handle.stop();
+          throw new Error("no port");
         }),
       });
 
@@ -961,7 +962,8 @@ describe("startWorkspace", () => {
       expect(states(deps)).toEqual([
         [false, {}],
         [false, { api: { runner: "process" as const, pid: 101 } }],
-        [false, {}],
+        [false, { api: { runner: "process" as const, pid: 101 }, web: { runner: "process" as const, pid: 102 } }],
+        [false, { api: { runner: "process" as const, pid: 101 } }],
       ]);
     });
 
@@ -1011,6 +1013,20 @@ describe("startWorkspace", () => {
       expect(writes).toBe(3);
     });
 
+    it("should stop following the logs of what it leaves for its caller to stop", async () => {
+      const releaseLogs = mock(() => {});
+      const deps = makeDeps({
+        startService: mock(async ({ serviceName }) => {
+          if (serviceName === "web") throw new Error("no port");
+          return { ...fakeProcess(serviceName, 101), releaseLogs };
+        }),
+      });
+
+      await expect(startWorkspace({}, deps)).rejects.toThrow("no port");
+
+      expect(releaseLogs).toHaveBeenCalledTimes(1);
+    });
+
     it("should not save containers, which Compose keeps track of", async () => {
       const deps = makeDeps({
         startService: mock(async ({ serviceName, onStarted }) => {
@@ -1058,7 +1074,7 @@ describe("startWorkspace", () => {
     expect(deps.composeUp).not.toHaveBeenCalled();
   });
 
-  it("should stop started services when aborted between layers", async () => {
+  it("should hand over the services that were ready when aborted between layers", async () => {
     const controller = new AbortController();
     const stopMock = mock(() => Promise.resolve());
     const deps = makeDeps({
@@ -1073,15 +1089,19 @@ describe("startWorkspace", () => {
       }),
     });
 
+    const ready: string[] = [];
+    const onServiceReady = ({ serviceName }: ServiceHandle) => void ready.push(serviceName);
     await expect(
-      startWorkspace({ signal: controller.signal }, deps),
+      startWorkspace({ signal: controller.signal, onServiceReady }, deps),
     ).rejects.toThrow(OrchestratorError);
 
     expect(deps.startService).toHaveBeenCalledTimes(1);
-    expect(stopMock).toHaveBeenCalledTimes(1);
+    // Its caller stops them, with their preStop hooks.
+    expect(ready).toEqual(["api"]);
+    expect(stopMock).not.toHaveBeenCalled();
   });
 
-  it("should stop succeeded handles when one service in a layer fails", async () => {
+  it("should hand over the services that were ready when another in their layer fails", async () => {
     const config = makeConfig({
       services: {
         svcA: {
@@ -1125,8 +1145,11 @@ describe("startWorkspace", () => {
       }),
     });
 
-    await expect(startWorkspace({}, deps)).rejects.toThrow("svcB failed");
-    expect(stopMock).toHaveBeenCalledTimes(1);
+    const ready: string[] = [];
+    const onServiceReady = ({ serviceName }: ServiceHandle) => void ready.push(serviceName);
+    await expect(startWorkspace({ onServiceReady }, deps)).rejects.toThrow("svcB failed");
+    expect(ready).toEqual(["svcA"]);
+    expect(stopMock).not.toHaveBeenCalled();
   });
 });
 

@@ -141,7 +141,7 @@ describe("a plugin service's lifecycle", () => {
     expect(withoutPlans()).toEqual([]);
   });
 
-  it("should abort a prepare under way and stop what's running when interrupted", async () => {
+  it("should abort a prepare under way when interrupted, and start nothing more", async () => {
     const interrupt = new AbortController();
     let aborted = false;
     workspace = await createWorkspace({
@@ -165,7 +165,6 @@ describe("a plugin service's lifecycle", () => {
     await expect(workspace.up({ signal: interrupt.signal })).rejects.toThrow();
 
     expect(aborted).toBe(true);
-    expect(workspace.journal).toContain("stop cache");
     expect(workspace.journal).not.toContain("start api");
   });
 

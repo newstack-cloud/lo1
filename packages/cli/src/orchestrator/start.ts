@@ -73,6 +73,7 @@ type LayerStartContext = {
   workspaceDir: string;
   compose: ComposeContext;
   processes: ProcessRecord;
+  onServiceReady?: (handle: ServiceHandle) => void;
   detached: boolean;
   signal?: AbortSignal;
   deps: OrchestratorDeps;
@@ -216,6 +217,7 @@ export async function startWorkspace(
     processes: createProcessRecord((services) =>
       deps.writeState({ ...baseState, services, ready: false }, workspaceDir),
     ),
+    onServiceReady: options.onServiceReady,
     detached: options.detached === true,
     signal: options.signal,
     deps,
@@ -532,20 +534,16 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
 
       const results = await Promise.allSettled(layerPromises);
       for (const result of results) {
-        if (result.status === "fulfilled") allHandles.push(result.value);
+        if (result.status !== "fulfilled") continue;
+        allHandles.push(result.value);
+        ctx.onServiceReady?.(result.value);
       }
 
       // The last, as a failure is reported early unless nothing else is starting.
       if (failures.length > 0) throw failures.at(-1);
     }
   } catch (err) {
-    for (const handle of allHandles) {
-      try {
-        await handle.stop();
-      } catch {
-        // Best-effort cleanup
-      }
-    }
+    for (const handle of allHandles) handle.releaseLogs?.();
     // Teardown then stops only what's still running, and runs no hooks for the rest.
     await ctx.processes.save().catch(() => {});
     throw err;
