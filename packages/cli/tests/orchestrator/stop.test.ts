@@ -182,7 +182,11 @@ describe("stopWorkspace", () => {
     /** Stops `search` as `lo1 down` does, with only `lo1.yaml` and the state file to go by. */
     async function stopSearch(
       plugin: string,
-      { handles, planTimeoutMs = 5000 }: { handles?: ServiceHandle[]; planTimeoutMs?: number } = {},
+      {
+        handles,
+        planTimeoutMs = 5000,
+        dependsOn = [],
+      }: { handles?: ServiceHandle[]; planTimeoutMs?: number; dependsOn?: string[] } = {},
     ) {
       const dir = await realpath(await mkdtemp(join(tmpdir(), "lo1-stop-")));
       try {
@@ -196,13 +200,18 @@ describe("stopWorkspace", () => {
             version: "1",
             name: "shop",
             plugins: { box: "./box.mjs" },
-            services: { search: { ...service, type: "box", hooks, env: { MODE: "own" } } },
+            services: {
+              search: { ...service, type: "box", hooks, env: { MODE: "own" }, dependsOn },
+              ...Object.fromEntries(dependsOn.map((name) => [name, { ...service, type: "box" }])),
+            },
           }),
           readState: async () => ({
             ...sampleState,
             workspaceDir: dir,
             services: { search: { runner: "process" } },
-            plannedServices: { search: { kind: "process" } },
+            plannedServices: Object.fromEntries(
+              ["search", ...dependsOn].map((name) => [name, { kind: "process" }]),
+            ),
           }),
         });
 
@@ -254,6 +263,73 @@ describe("stopWorkspace", () => {
       expect(events).toContainEqual({
         kind: "error",
         message: expect.stringMatching(/preStop hook of "search" runs without.*no such file/s),
+      });
+    });
+
+    it("should not get a dependency's value that its own plan might replace", async () => {
+      const { env, omit, events } = await stopSearch(
+        `export default () => ({
+          api: 1,
+          plan: ({ name }) => {
+            if (name === "search") throw new Error("no such file");
+            const run = { kind: "process", command: "x" };
+            return { run, dependentEnv: () => ({ DATABASE_URL: "from db" }) };
+          },
+        });`,
+        { dependsOn: ["db"] },
+      );
+
+      expect(env).not.toHaveProperty("DATABASE_URL");
+      expect(omit).toEqual(["DATABASE_URL"]);
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/runs without the variables that plugins set for it/),
+      });
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/runs without DATABASE_URL: the service's own plan might/),
+      });
+    });
+
+    it("should run without a variable that two dependencies disagree on", async () => {
+      const { env, omit, events } = await stopSearch(
+        `export default () => ({
+          api: 1,
+          plan: ({ name }) => ({
+            run: { kind: "process", command: "x" },
+            dependentEnv: () => ({ DATABASE_URL: name }),
+          }),
+        });`,
+        { dependsOn: ["orders", "users"] },
+      );
+
+      expect(env).not.toHaveProperty("DATABASE_URL");
+      expect(omit).toEqual(["DATABASE_URL"]);
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/runs without DATABASE_URL: "orders" and "users" set it/),
+      });
+    });
+
+    it("should say when one dependency's variables fail, and still get another's", async () => {
+      const { env, events } = await stopSearch(
+        `export default () => ({
+          api: 1,
+          plan: ({ name }) => ({
+            run: { kind: "process", command: "x" },
+            dependentEnv: () => {
+              if (name === "db") throw new Error("no password");
+              return { CACHE_URL: "redis://cache" };
+            },
+          }),
+        });`,
+        { dependsOn: ["db", "cache"] },
+      );
+
+      expect(env.CACHE_URL).toBe("redis://cache");
+      expect(events).toContainEqual({
+        kind: "error",
+        message: expect.stringMatching(/without the variables that "db" sets.*: no password/),
       });
     });
 
@@ -333,6 +409,25 @@ describe("stopWorkspace", () => {
         CACHE: "redis://localhost:6379",
       });
       expect(errors).toEqual([]);
+    });
+
+    it("should ask again for the variables it sets, and leave out one with no value", async () => {
+      const { env, omit, errors } = await stopApi(`export default () => ({
+        api: 1,
+        plan: () => ({
+          run: { kind: "containers", containers: { main: { image: "db:1" } } },
+          dependentEnv: (from) => ({ DB_PORT: String(from.address().port), DB_KEY: undefined }),
+        }),
+      });`);
+
+      expect(env.DB_PORT).toBe("15432");
+      expect(omit).toEqual(["DB_KEY"]);
+      expect(errors).toEqual([
+        {
+          kind: "error",
+          message: 'The preStop hook of "api" runs without DB_KEY: "db" gives it no value',
+        },
+      ]);
     });
 
     it("should leave out what refers to a service that --services left out", async () => {

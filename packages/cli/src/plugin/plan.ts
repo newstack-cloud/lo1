@@ -1,4 +1,4 @@
-import type { Plugin, ServiceConfig, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
+import type { Plugin, ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import { proxyServiceId } from "../compose/generate";
 import { containerName, type ServicePlans } from "../compose/plan";
 import { createLog } from "../debug";
@@ -38,7 +38,6 @@ export async function planServices(
       const checked = checkPlan(await plugin.plan(toPluginService(name, config, workspaceDir)));
       if ("plan" in checked) {
         plans.set(name, checked.plan);
-        foundProblems.push(...findUnsupported(checked.plan));
       } else {
         foundProblems.push(...checked.problems);
       }
@@ -67,11 +66,6 @@ function findRunSettings(service: ServiceConfig): string[] {
   return (["command", "containerImage", "compose"] as const)
     .filter((setting) => service[setting] !== undefined)
     .map((setting) => `can't set ${setting}, because the plugin decides what to run`);
-}
-
-/** Parts of the contract that this version would otherwise ignore without saying so. */
-function findUnsupported({ dependentEnv }: ServicePlan): string[] {
-  return dependentEnv ? ["this version of lo1 doesn't support dependentEnv yet"] : [];
 }
 
 /**

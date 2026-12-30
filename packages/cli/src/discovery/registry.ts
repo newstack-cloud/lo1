@@ -1,6 +1,6 @@
 import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import { createLog } from "../debug";
-import type { ServicePlans } from "../compose/plan";
+import { plannedEnvOf, type ServicePlans } from "../compose/plan";
 import { getMessage } from "../plugin/import";
 import {
   findPlannedService,
@@ -10,12 +10,14 @@ import {
   type PlannedServices,
 } from "./ports";
 import { mapValues, without } from "../records";
+import { collectDependentEnv } from "./dependent-env";
 import {
   fillReferences,
   fillVariables,
   pluginOutputs,
   ServiceReferenceError,
   setsOwnUrl,
+  VARIABLE_NAME,
   type ReferenceSource,
   type VariableHandlers,
 } from "./references";
@@ -150,24 +152,23 @@ function addPluginOutputs(
         else env[discoveryKey(name, output)] = value;
       }
     } catch (err) {
-      onProblem(`the ${discoveryKey(name, "*")} variables from its plugin`, getMessage(err));
+      // Without a plan, what the plugin sets for dependents is missing too.
+      const missing = registry.plans.has(name) ? `${discoveryKey(name, "*")} ` : "";
+      onProblem(`the ${missing}variables from the plugin of "${name}"`, getMessage(err));
     }
   }
 }
 
 /**
  * The variables that what lo1 runs on the host mustn't get from lo1's own environment, given
- * what `buildServiceEnv` returned: those that the service or its plan sets but that have no
- * value, and discovery variables from another lo1 that started this one.
+ * what `buildServiceEnv` returned: those it reported as `missing`, and discovery variables from
+ * another lo1 that started this one.
  */
-export function findLeftOut(
-  env: Record<string, string>,
-  service: ServiceConfig,
-  plannedEnv: Record<string, string> = {},
-): string[] {
+export function findLeftOut(env: Record<string, string>, missing: string[]): string[] {
   const inherited = Object.keys(process.env).filter((key) => key.startsWith("LO1_SERVICE_"));
-  const names = new Set([...Object.keys({ ...plannedEnv, ...service.env }), ...inherited]);
-  return [...names].filter((name) => !Object.hasOwn(env, name));
+  // Some problems are reported for several variables at once, and don't name them.
+  const names = missing.filter((name) => VARIABLE_NAME.test(name));
+  return [...new Set([...names, ...inherited])].filter((name) => !Object.hasOwn(env, name));
 }
 
 export type ServiceEnvOptions = VariableHandlers & {
@@ -177,6 +178,18 @@ export type ServiceEnvOptions = VariableHandlers & {
   escape?: (value: string) => string;
 };
 
+/** Empties `env`, and reports each variable so that it isn't taken from the user's shell. */
+function leaveOutAll(env: Record<string, string>, onLeftOut: VariableHandlers["onLeftOut"]): void {
+  for (const variable of Object.keys(env)) {
+    delete env[variable];
+    onLeftOut?.(variable, "the service's own plan might set it to something else");
+  }
+}
+
+/**
+ * Everything that lo1 sets for a service. Where several sources set one variable, the order of
+ * precedence is the service's own `env`, its plan, its dependencies' plugins, then discovery.
+ */
 export function buildServiceEnv(
   serviceName: string,
   serviceConfig: ServiceConfig,
@@ -201,9 +214,17 @@ export function buildServiceEnv(
     (text, options) => fillReferences(registry, text, consumerMode, options),
     handlers,
   );
+  // A variable that can't be filled in is left out, not taken from a source with lower precedence.
+  const ownOrPlanned = { ...plannedEnv, ...own };
+  const plan = registry.plans.get(serviceName);
+  // Hooks don't get what a plan sets in its container, and mustn't get another value instead.
+  const overrides = { ...(plan && plannedEnvOf(plan)), ...ownOrPlanned };
+  const dependent = collectDependentEnv(serviceConfig, registry, consumerMode, overrides, handlers);
+  // If the plugin couldn't be asked for the plan, there's no telling what it would override.
+  if (registry.planFailures?.has(serviceName)) leaveOutAll(dependent, onLeftOut);
   return {
-    // A variable that can't be filled in is left out, so a discovery one mustn't stand in for it.
-    ...mapValues(without(discoveryVars, { ...plannedEnv, ...own }), escape),
+    ...mapValues(without(discoveryVars, ownOrPlanned), escape),
+    ...mapValues(dependent, escape),
     ...mapValues(planned, escape),
     ...fillVariables(
       own,

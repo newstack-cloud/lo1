@@ -30,6 +30,7 @@ export class ServiceReferenceError extends Lo1Error {
 }
 
 const OUTPUT_NAME = /^[a-zA-Z0-9._-]+$/;
+export const VARIABLE_NAME = /^[^=\s]+$/;
 
 /** Matches `${{ service.output }}`, and `$${{ }}` for one to keep as text. */
 const REFERENCE = /(\$?)\$\{\{(.*?)\}\}/gs;
@@ -237,21 +238,60 @@ export function pluginOutputs(
   return outputs;
 }
 
-/** Plugins can be JavaScript, where nothing else checks what they return. */
 function checkOutputs(outputs: unknown): asserts outputs is Record<string, string | undefined> {
-  if (typeof outputs !== "object" || outputs === null || outputs instanceof Promise) {
-    throw new ServiceReferenceError("outputs has to return an object, and can't be async");
-  }
-  for (const [name, value] of Object.entries(outputs)) {
+  checkTexts("outputs", outputs);
+  for (const name of Object.keys(outputs)) {
     if (!OUTPUT_NAME.test(name)) {
       throw new ServiceReferenceError(
         `an output's name can only have letters, digits, ".", "-" and "_", not "${name}"`,
       );
     }
+  }
+}
+
+/** Plugins can be JavaScript, where nothing else checks what they return. */
+function checkTexts(
+  method: "outputs" | "dependentEnv",
+  returned: unknown,
+): asserts returned is Record<string, string | undefined> {
+  if (typeof returned !== "object" || returned === null || returned instanceof Promise) {
+    throw new ServiceReferenceError(`${method} has to return an object, and can't be async`);
+  }
+
+  for (const [name, value] of Object.entries(returned)) {
     if (value !== undefined && typeof value !== "string") {
-      throw new ServiceReferenceError(`the output "${name}" has to be a string`);
+      throw new ServiceReferenceError(`"${name}" in ${method} has to be a string`);
     }
   }
+}
+
+/**
+ * The variables that a service's plugin sets for the services that depend on it, with
+ * `undefined` for any that has no value. Throws if they can't be worked out.
+ */
+export function dependentVariables(
+  source: ReferenceSource,
+  name: string,
+  consumer: Consumer,
+): Record<string, string | undefined> {
+  const plan = source.plans.get(name);
+  if (!plan?.dependentEnv) return {};
+  const variables: unknown = plan.dependentEnv(createViewpoint(source, name, consumer, []));
+  checkTexts("dependentEnv", variables);
+
+  for (const variable of Object.keys(variables)) {
+    if (!VARIABLE_NAME.test(variable)) {
+      throw new ServiceReferenceError(`"${variable}" in dependentEnv can't be a variable's name`);
+    }
+
+    // One could replace another service's address. Plugins use `outputs` for these.
+    if (variable.toUpperCase().startsWith("LO1_")) {
+      throw new ServiceReferenceError(
+        `dependentEnv can't set ${variable}, since names that start with LO1_ are lo1's own`,
+      );
+    }
+  }
+  return variables;
 }
 
 /** A service as `consumer` reaches it, for a plugin to work out its outputs from. */

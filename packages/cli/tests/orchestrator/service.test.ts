@@ -9,7 +9,7 @@ import {
 import { ComposeExecError } from "../../src/runner/compose";
 import type { ProcessHandle } from "../../src/runner/process";
 import { ReadinessProbeError } from "../../src/readiness/probe";
-import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import {
   buildEndpointRegistry,
   buildServiceEnv,
@@ -451,6 +451,25 @@ describe("startService", () => {
       expect(env).not.toHaveProperty("DB");
       expect(omit).toEqual(["DB", "LO1_SERVICE_DB_URL"]);
     }
+  });
+
+  it("should keep a dependency's variable with no value from coming from the user's shell", async () => {
+    const config = makeConfig({ db: {}, api: { dependsOn: ["db"] } });
+    const plan: ServicePlan = {
+      run: { kind: "process", command: "serve" },
+      dependentEnv: () => ({ DATABASE_URL: undefined }),
+    };
+    const deps = makeDeps({ buildServiceEnv });
+    const options = makeOptions({
+      serviceConfig: config.services.api,
+      config,
+      registry: buildEndpointRegistry(config, {}, new Map([["db", plan]])),
+    });
+
+    await startService(options, deps);
+
+    const [started] = (deps.startProcess as ReturnType<typeof mock>).mock.calls[0];
+    expect(started.omit).toEqual(["DATABASE_URL"]);
   });
 
   it.each([
