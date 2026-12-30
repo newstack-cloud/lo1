@@ -139,4 +139,18 @@ describe("workspaceSchema", () => {
 
     expect(result.error?.issues[0].message).toContain("Expected the plugin's settings");
   });
+
+  test.each([
+    ["redis", true],
+    ["postgresql+psycopg", true],
+    ["redis://", false],
+    ["", false],
+    ["1http", false],
+  ])("checks that a service's scheme can start a URL: %p", (scheme, valid) => {
+    const services = { cache: { type: "service", path: ".", port: 6379, scheme } };
+
+    const result = workspaceSchema.safeParse({ version: "1", name: "my-project", services });
+
+    expect(result.success).toBe(valid);
+  });
 });
