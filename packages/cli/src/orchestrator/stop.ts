@@ -179,6 +179,17 @@ export async function stopOwnProcesses(handles: ServiceHandle[] = []): Promise<v
   await Promise.all(running.map((handle) => handle.stop()));
 }
 
+/** Removes the containers and network of a run whose services have already been stopped. */
+export async function removeInfrastructure(
+  saved: WorkspaceState,
+  { clean = false }: { clean?: boolean } = {},
+  deps: Pick<StopDeps, "composeDown" | "removeNetwork"> = createDefaultStopDeps(),
+): Promise<void> {
+  const { projectName, fileArgs, workspaceDir, workspaceName } = saved;
+  await deps.composeDown({ projectName, fileArgs, cwd: workspaceDir, clean });
+  await deps.removeNetwork(projectName, networkId(workspaceName));
+}
+
 type StopServicesContext = Omit<
   ServicePreStopContext,
   "handle" | "config" | "registry" | "plannedEnv"

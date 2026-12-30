@@ -217,6 +217,7 @@ type RealDeps =
   | "readState"
   | "writeState"
   | "removeState"
+  | "withStateLock"
   | "findPortConflicts"
   | "initLogDir";
 

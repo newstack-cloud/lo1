@@ -14,7 +14,7 @@ import { toComposeServices, type PlannedComposeService, type ServicePlans } from
 const debug = createLog("compose");
 
 /** The Compose file that lo1 writes, in `.lo1/`. */
-const COMPOSE_FILE = "compose.generated.yaml";
+export const COMPOSE_FILE = "compose.generated.yaml";
 
 export function projectId(workspaceName: string): string {
   return `lo1-${workspaceName}`;
