@@ -151,7 +151,6 @@ export type StartResult = {
   plugins: Map<string, Plugin>;
   registry: EndpointRegistry;
   plannedServices: PlannedServices;
-  pluginEnvVars: Record<string, string>;
   compose: ComposeContext;
   timings: StartTimings;
 };
@@ -182,8 +181,6 @@ export type WorkspaceState = {
   fileArgs: string[];
   workspaceDir: string;
   services: Record<string, ServiceState>;
-  /** Plugin env vars the services were started with, so a restart can reuse them. */
-  pluginEnvVars?: Record<string, string>;
   /** The `lo1 up --mode` override, so a restart runs the service the same way. */
   modeOverride?: "dev" | "container";
   /** The services that `lo1 up --services` left out, so that a restart does too. */

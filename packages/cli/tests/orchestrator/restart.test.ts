@@ -67,7 +67,6 @@ function makeContext({ deps, ...overrides }: ContextOverrides = {}) {
     registry: buildEndpointRegistry(config),
     plugins: new Map(),
     plannedServices: { orders: { kind: "process" } },
-    pluginEnvVars: { QUEUE_URL: "x" },
     compose: { projectName: "lo1-shop", fileArgs: [], cwd: "/ws" },
     detached: true,
     emit: (e) => events.push(e),
@@ -96,7 +95,7 @@ describe("restartService", () => {
     expect(ctx.deps.executeHook).toHaveBeenCalledTimes(1);
     expect(current.stop).toHaveBeenCalled();
     const opts = (ctx.deps.startService as ReturnType<typeof mock>).mock.calls[0][0];
-    expect(opts).toMatchObject({ detached: true, recreate: true, pluginEnvVars: { QUEUE_URL: "x" } });
+    expect(opts).toMatchObject({ detached: true, recreate: true });
     expect(handle.pid).toBe(2);
   });
 

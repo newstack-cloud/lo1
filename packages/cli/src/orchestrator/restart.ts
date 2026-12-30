@@ -39,7 +39,6 @@ export type RestartContext = {
   plugins: Map<string, Plugin>;
   /** What plugins planned when `lo1 up` started, which the proxy and other services rely on. */
   plannedServices: PlannedServices;
-  pluginEnvVars: Record<string, string>;
   compose: ComposeContext;
   /** Restarted host processes outlive the command that restarted them. */
   detached: boolean;
@@ -169,7 +168,6 @@ export async function restartService(
       serviceConfig,
       config: ctx.config,
       registry: ownCtx.registry,
-      pluginEnvVars: ctx.pluginEnvVars,
       workspaceDir: resolve(ctx.workspaceDir),
       compose: ctx.compose,
       ...(planned && {
@@ -231,7 +229,6 @@ async function runPreStop(
     config: ctx.config,
     workspaceDir: ctx.workspaceDir,
     registry: ctx.registry,
-    pluginEnvVars: ctx.pluginEnvVars,
     executeHook: ctx.deps.executeHook,
     emit: ctx.emit,
     signal: ctx.signal,

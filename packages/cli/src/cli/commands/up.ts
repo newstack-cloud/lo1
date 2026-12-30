@@ -225,7 +225,6 @@ export function startWatching(
         registry: result.registry,
         plugins: result.plugins,
         plannedServices: result.plannedServices,
-        pluginEnvVars: result.pluginEnvVars,
         compose: result.compose,
         detached: false,
         signal,

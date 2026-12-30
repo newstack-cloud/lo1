@@ -4,7 +4,6 @@ import {
   buildEndpointRegistry,
   buildDiscoveryEnvVars,
   buildServiceEnv,
-  translatePluginEnvVars,
 } from "../../src/discovery/registry";
 import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
 
@@ -241,57 +240,20 @@ describe("buildDiscoveryEnvVars", () => {
   });
 });
 
-describe("translatePluginEnvVars", () => {
-  it("should replace container hostnames with localhost for host consumers", () => {
-    const registry = buildEndpointRegistry(makeConfig());
-    const pluginVars = {
-      DB_URL: "http://users-api:8080/db",
-      OTHER: "unchanged",
-    };
-
-    const translated = translatePluginEnvVars(pluginVars, registry);
-    expect(translated["DB_URL"]).toBe("http://localhost:8080/db");
-    expect(translated["OTHER"]).toBe("unchanged");
-  });
-
-  it("should use hostPort when translating for host consumers", () => {
-    const config = makeConfig({
-      services: {
-        db: {
-          type: "service",
-          path: "./services/db",
-          port: 5432,
-          hostPort: 15432,
-          mode: "container",
-          dependsOn: [],
-        },
-      },
-    });
-    const registry = buildEndpointRegistry(config);
-    const pluginVars = {
-      DATABASE_URL: "postgres://db:5432/mydb",
-    };
-
-    const translated = translatePluginEnvVars(pluginVars, registry);
-    expect(translated["DATABASE_URL"]).toBe("postgres://localhost:15432/mydb");
-  });
-});
-
 describe("buildServiceEnv", () => {
-  it("should merge discovery + plugin + service env", () => {
+  it("should add lo1's own variables to the discovery ones", () => {
     const config = makeConfig();
     const registry = buildEndpointRegistry(config);
     const service = config.services["users-api"] as ServiceConfig;
 
-    const env = buildServiceEnv("users-api", service, config, registry, { PLUGIN_VAR: "x" }, "host");
+    const env = buildServiceEnv("users-api", service, config, registry, "host");
 
     expect(env["LO1_SERVICE_USERS_API_URL"]).toBeDefined();
-    expect(env["PLUGIN_VAR"]).toBe("x");
     expect(env["LO1_SERVICE_NAME"]).toBe("users-api");
     expect(env["LO1_WORKSPACE_NAME"]).toBe("my-platform");
   });
 
-  it("should let service env override plugin env", () => {
+  it("should let service env override a discovery variable", () => {
     const config = makeConfig({
       services: {
         "users-api": {
@@ -299,7 +261,7 @@ describe("buildServiceEnv", () => {
           path: "./services/users-api",
           port: 8080,
           mode: "dev",
-          env: { SHARED: "service-value" },
+          env: { LO1_SERVICE_USERS_API_URL: "service-value" },
           dependsOn: [],
         },
       },
@@ -307,50 +269,9 @@ describe("buildServiceEnv", () => {
     const registry = buildEndpointRegistry(config);
     const service = config.services["users-api"] as ServiceConfig;
 
-    const env = buildServiceEnv(
-      "users-api",
-      service,
-      config,
-      registry,
-      { SHARED: "plugin-value" },
-      "host",
-    );
+    const env = buildServiceEnv("users-api", service, config, registry, "host");
 
-    expect(env["SHARED"]).toBe("service-value");
-  });
-
-  it("should translate plugin env vars for host consumers", () => {
-    const config = makeConfig();
-    const registry = buildEndpointRegistry(config);
-    const service = config.services["users-api"] as ServiceConfig;
-
-    const env = buildServiceEnv(
-      "users-api",
-      service,
-      config,
-      registry,
-      { ENDPOINT: "http://orders-api:8081/v1" },
-      "host",
-    );
-
-    expect(env["ENDPOINT"]).toBe("http://localhost:8081/v1");
-  });
-
-  it("should keep internal hostnames for container consumers", () => {
-    const config = makeConfig();
-    const registry = buildEndpointRegistry(config);
-    const service = config.services["users-api"] as ServiceConfig;
-
-    const env = buildServiceEnv(
-      "users-api",
-      service,
-      config,
-      registry,
-      { ENDPOINT: "http://orders-api:8081/v1" },
-      "container",
-    );
-
-    expect(env["ENDPOINT"]).toBe("http://orders-api:8081/v1");
+    expect(env["LO1_SERVICE_USERS_API_URL"]).toBe("service-value");
   });
 });
 
@@ -360,7 +281,7 @@ describe("buildServiceEnv with variables that a plan sets", () => {
   const build = (env: Record<string, string>, plannedEnv: Record<string, string>) => {
     const problems: string[] = [];
     const service = { ...config.services["users-api"], env };
-    const built = buildServiceEnv("users-api", service, config, registry, {}, "host", {
+    const built = buildServiceEnv("users-api", service, config, registry, "host", {
       plannedEnv,
       onProblem: (variable) => problems.push(variable),
     });

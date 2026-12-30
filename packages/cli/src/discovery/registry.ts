@@ -119,23 +119,6 @@ export function buildDiscoveryEnvVars(
   return env;
 }
 
-export function translatePluginEnvVars(
-  pluginEnvVars: Record<string, string>,
-  registry: EndpointRegistry,
-): Record<string, string> {
-  const translated: Record<string, string> = {};
-
-  for (const [key, value] of Object.entries(pluginEnvVars)) {
-    let result = value;
-    for (const [name, endpoint] of registry.endpoints) {
-      result = result.replaceAll(`${name}:${endpoint.port}`, `localhost:${endpoint.hostPort}`);
-    }
-    translated[key] = result;
-  }
-
-  return translated;
-}
-
 /** The variable for a service's output, such as `LO1_SERVICE_DB_ADMIN_URL` for `adminUrl`. */
 export function discoveryKey(service: string, output: string): string {
   const name = output.replaceAll(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll(/[.-]/g, "_");
@@ -199,7 +182,6 @@ export function buildServiceEnv(
   serviceConfig: ServiceConfig,
   config: WorkspaceConfig,
   registry: EndpointRegistry,
-  pluginEnvVars: Record<string, string>,
   consumerMode: Consumer,
   { plannedEnv = {}, escape = (value) => value, onProblem, onLeftOut }: ServiceEnvOptions = {},
 ): Record<string, string> {
@@ -212,14 +194,7 @@ export function buildServiceEnv(
   const discoveryVars = buildDiscoveryEnvVars(registry, consumerMode);
   addPluginOutputs(discoveryVars, serviceConfig, registry, consumerMode, reportProblem);
 
-  const translatedPluginVars =
-    consumerMode === "host"
-      ? translatePluginEnvVars(pluginEnvVars, registry)
-      : { ...pluginEnvVars };
-
-  // A variable that can't be filled in is left out, so a weaker one mustn't stand in for it.
   const own = serviceConfig.env ?? {};
-  const weaker = { ...discoveryVars, ...translatedPluginVars };
   const handlers = { onProblem: reportProblem, onLeftOut };
   const planned = fillVariables(
     without(plannedEnv, own),
@@ -227,7 +202,8 @@ export function buildServiceEnv(
     handlers,
   );
   return {
-    ...mapValues(without(weaker, { ...plannedEnv, ...own }), escape),
+    // A variable that can't be filled in is left out, so a discovery one mustn't stand in for it.
+    ...mapValues(without(discoveryVars, { ...plannedEnv, ...own }), escape),
     ...mapValues(planned, escape),
     ...fillVariables(
       own,

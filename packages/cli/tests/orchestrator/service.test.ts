@@ -45,7 +45,7 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
       exitPromise: new Promise<number | null>(() => {}),
     })),
     executeHook: mock((_name, _cmd, _opts) => Promise.resolve({ exitCode: 0, hookName: _name })),
-    buildServiceEnv: mock((_name, _svc, _config, _reg, _plugin, _mode) => ({ PORT: "3000" })),
+    buildServiceEnv: mock((_name, _svc, _config, _reg, _mode) => ({ PORT: "3000" })),
     waitForReady: mock(() => Promise.resolve()),
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
@@ -75,7 +75,6 @@ function makeOptions(overrides: Partial<StartServiceOptions> = {}): StartService
     serviceConfig: config.services.api,
     config,
     registry: makeRegistry(),
-    pluginEnvVars: {},
     workspaceDir: "/workspace",
     compose,
     ...overrides,
@@ -365,7 +364,8 @@ describe("startService", () => {
 
     await startService(options, deps);
 
-    const mode = (deps.buildServiceEnv as ReturnType<typeof mock>).mock.calls[0][5];
+    const [name, , , , mode] = (deps.buildServiceEnv as ReturnType<typeof mock>).mock.calls[0];
+    expect(name).toBe("api");
     expect(mode).toBe("host");
   });
 
@@ -375,18 +375,6 @@ describe("startService", () => {
     const options = makeOptions({ serviceConfig: config.services.api, config });
 
     await expect(startService(options, deps)).rejects.toThrow(ServiceStartError);
-  });
-
-  it("should build service env with correct arguments", async () => {
-    const deps = makeDeps();
-    const options = makeOptions({ pluginEnvVars: { DB_URL: "pg:5432" } });
-
-    await startService(options, deps);
-
-    const [name, _svc, _config, _reg, pluginEnv] = (deps.buildServiceEnv as ReturnType<typeof mock>)
-      .mock.calls[0];
-    expect(name).toBe("api");
-    expect(pluginEnv).toEqual({ DB_URL: "pg:5432" });
   });
 
   it("should call waitForReady when readinessProbe is configured and probe succeeds", async () => {

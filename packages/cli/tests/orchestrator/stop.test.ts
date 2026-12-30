@@ -882,14 +882,14 @@ describe("hydrateHandles", () => {
 });
 
 describe("runServicePreStop", () => {
-  it("gives the hook the plugin variables the service was started with", async () => {
+  it("gives the hook the service's own variables", async () => {
     const executeHook = mock((name: string) => Promise.resolve({ exitCode: 0, hookName: name }));
     const config = {
       version: "1",
       name: "shop",
       services: {
         api: { type: "service", path: "./api", mode: "dev", dependsOn: [], initTask: false,
-          hooks: { preStop: "./drain.sh" } },
+          env: { QUEUE_URL: "http://localhost:9324" }, hooks: { preStop: "./drain.sh" } },
       },
     } as unknown as WorkspaceConfig;
 
@@ -898,7 +898,6 @@ describe("runServicePreStop", () => {
       config,
       workspaceDir: "/ws",
       registry: buildEndpointRegistry(config),
-      pluginEnvVars: { QUEUE_URL: "http://localhost:9324" },
       executeHook,
       emit: () => {},
     });
