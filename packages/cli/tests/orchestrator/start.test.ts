@@ -108,6 +108,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     ),
     trustCaddyCa: mock(() => Promise.resolve()),
     ...fakeStateFile(),
+    withStateLock: (_dir, change) => change(),
     findPortConflicts: mock(() => Promise.resolve([])),
     initLogDir: mock(() => Promise.resolve()),
     ...overrides,

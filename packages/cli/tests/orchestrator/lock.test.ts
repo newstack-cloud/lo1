@@ -1,8 +1,15 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, mock } from "bun:test";
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { lockPath, removeStaleLock, withWorkspaceLock } from "../../src/orchestrator/lock";
+import {
+  acquireWorkspaceLock,
+  LOCK_TOKEN_VARIABLE,
+  lockPath,
+  removeLockIfUnchanged,
+  waitForHolder,
+  withWorkspaceLock,
+} from "../../src/orchestrator/lock";
 
 async function withTempDir(fn: (dir: string) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "lo1-lock-"));
@@ -12,6 +19,48 @@ async function withTempDir(fn: (dir: string) => Promise<void>) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+describe("a restart that a hook runs", () => {
+  it("should restart nothing once another command has taken the lock from the hook's lo1", () =>
+    withTempDir(async (dir) => {
+      await mkdir(join(dir, ".lo1"));
+      await writeFile(lockPath(dir), `${process.pid}\nup suspended\n`);
+      // Another hook's restart has its turn first.
+      const queue = join(dir, ".lo1", "hook-restart.lock");
+      await writeFile(queue, `${process.pid}\nrestart another-hook\n`);
+      const restart = mock(async () => {});
+      process.env[LOCK_TOKEN_VARIABLE] = "suspended";
+      try {
+        const queued = withWorkspaceLock(dir, restart, { purpose: "restart" });
+        queued.catch(() => {});
+        await new Promise((r) => setTimeout(r, 50));
+        await writeFile(lockPath(dir), `${process.pid}\nup newer\n`);
+        await rm(queue);
+
+        await expect(queued).rejects.toThrow("no longer controls the workspace");
+      } finally {
+        delete process.env[LOCK_TOKEN_VARIABLE];
+      }
+
+      expect(restart).not.toHaveBeenCalled();
+      // The next one mustn't have to wait for it.
+      expect(await readdir(join(dir, ".lo1"))).toEqual(["state.lock"]);
+    }));
+});
+
+describe("releasing the lock", () => {
+  it("should leave it to a command that has taken it", () =>
+    withTempDir(async (dir) => {
+      const lock = await acquireWorkspaceLock(dir, { purpose: "up" });
+      expect(await lock.isHeld()).toBe(true);
+      await writeFile(lockPath(dir), `${process.pid}\ndown another-token\n`);
+
+      expect(await lock.isHeld()).toBe(false);
+      await lock.release();
+
+      expect(await readFile(lockPath(dir), "utf-8")).toContain("down another-token");
+    }));
+});
 
 describe("withWorkspaceLock", () => {
   it("runs one holder at a time", () =>
@@ -25,7 +74,7 @@ describe("withWorkspaceLock", () => {
             await new Promise((r) => setTimeout(r, 30));
             order.push(`${name} out`);
           },
-          { pollMs: 5 },
+          { purpose: "restart", pollMs: 5 },
         );
 
       await Promise.all([hold("a"), hold("b"), hold("c")]);
@@ -42,10 +91,13 @@ describe("withWorkspaceLock", () => {
       let held = "";
       await withWorkspaceLock(dir, async () => {
         held = await readFile(lockPath(dir), "utf-8");
+      }, { purpose: "restart" });
+      const failed = withWorkspaceLock(dir, () => Promise.reject(new Error("boom")), {
+        purpose: "restart",
       });
-      const failed = withWorkspaceLock(dir, () => Promise.reject(new Error("boom")));
 
-      expect(held).toBe(String(process.pid));
+      // lo1 0.5 and earlier read only the pid.
+      expect(Number.parseInt(held, 10)).toBe(process.pid);
       await expect(failed).rejects.toThrow("boom");
       await expect(readFile(lockPath(dir), "utf-8")).rejects.toThrow();
     }));
@@ -55,7 +107,7 @@ describe("withWorkspaceLock", () => {
       await mkdir(join(dir, ".lo1"), { recursive: true });
       await writeFile(lockPath(dir), "999999");
 
-      const result = await withWorkspaceLock(dir, async () => "ran", { isAlive: () => false });
+      const result = await withWorkspaceLock(dir, async () => "ran", { purpose: "restart", isAlive: () => false });
 
       expect(result).toBe("ran");
     }));
@@ -66,8 +118,9 @@ describe("withWorkspaceLock", () => {
       await writeFile(lockPath(dir), "4242");
 
       const attempt = withWorkspaceLock(dir, async () => "ran", {
+        purpose: "restart",
         isAlive: () => true,
-        timeoutMs: 30,
+        whileHeld: waitForHolder({ timeoutMs: 30 }),
         pollMs: 5,
       });
 
@@ -81,6 +134,7 @@ describe("withWorkspaceLock", () => {
       const controller = new AbortController();
 
       const attempt = withWorkspaceLock(dir, async () => "ran", {
+        purpose: "restart",
         isAlive: () => true,
         pollMs: 5,
         signal: controller.signal,
@@ -96,9 +150,9 @@ describe("withWorkspaceLock", () => {
       // Holder 111 was found stale, but 222 took the lock before the removal.
       await writeFile(lockPath(dir), "222");
 
-      await removeStaleLock(lockPath(dir), "111");
+      await removeLockIfUnchanged(lockPath(dir), "111");
       const kept = await readFile(lockPath(dir), "utf-8");
-      await removeStaleLock(lockPath(dir), "222");
+      await removeLockIfUnchanged(lockPath(dir), "222");
 
       expect(kept).toBe("222");
       await expect(readFile(lockPath(dir), "utf-8")).rejects.toThrow();
@@ -111,7 +165,7 @@ describe("withWorkspaceLock", () => {
       // and reading it fail with EISDIR.
       await mkdir(lockPath(dir), { recursive: true });
 
-      await expect(withWorkspaceLock(dir, async () => "ran", { timeoutMs: 50 })).rejects.toThrow(
+      await expect(withWorkspaceLock(dir, async () => "ran", { purpose: "restart" })).rejects.toThrow(
         /EISDIR/,
       );
     }));

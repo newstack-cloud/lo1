@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { COMPOSE_FILE } from "../compose/generate";
 import { replaceFile } from "../files";
 import { retry } from "../retry";
 import type { WorkspaceState } from "./types";
@@ -38,4 +40,19 @@ export async function removeState(workspaceDir = "."): Promise<void> {
   } catch {
     // Ignore if file doesn't exist
   }
+}
+
+/**
+ * lo1 leaves the Compose file in place when it stops a workspace. If that has gone as well as
+ * the state, something else deleted them, and the run is `missing`.
+ */
+export type RunStatus = "current" | "stopped" | "replaced" | "missing";
+
+/** What has become of a run, which `lo1 down` or another `lo1 up` may have stopped. */
+export async function findRunStatus(workspaceDir: string, runId: string): Promise<RunStatus> {
+  const state = await readState(workspaceDir);
+  if (state) return state.runId === runId ? "current" : "replaced";
+  // It's there but couldn't be read, which doesn't mean that anything has stopped the run.
+  if (existsSync(statePath(workspaceDir))) return "current";
+  return existsSync(join(workspaceDir, ".lo1", COMPOSE_FILE)) ? "stopped" : "missing";
 }

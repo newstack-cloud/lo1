@@ -85,6 +85,8 @@ export type OrchestratorDeps = {
   readState: (workspaceDir?: string) => Promise<WorkspaceState | null>;
   writeState: (state: WorkspaceState, workspaceDir?: string) => Promise<void>;
   removeState: (workspaceDir?: string) => Promise<void>;
+  /** Runs a change to the state file on its own, from reading it to writing it. */
+  withStateLock: <T>(workspaceDir: string, change: () => Promise<T>) => Promise<T>;
   /** Returns the ports the workspace needs that something else is already using. */
   findPortConflicts: (config: WorkspaceConfig, planned: PlannedServices) => Promise<PortClaim[]>;
   /** Clears the logs of the previous run. */
@@ -115,6 +117,8 @@ export type StartOptions = {
    * that fails before this leaves that run as it was.
    */
   onLoaded?: () => void;
+  /** Called once the state is first saved, with what clearing up needs if the run then fails. */
+  onStateSaved?: (state: WorkspaceState) => void;
   /**
    * Called with each service that has become ready. If the start then fails, these are left
    * running for the caller to stop, so that their preStop hooks run.

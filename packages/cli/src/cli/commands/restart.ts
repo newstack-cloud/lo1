@@ -19,7 +19,7 @@ import type { ServiceHandle } from "../../orchestrator/service";
 import { buildServiceState } from "../../orchestrator/start";
 import { readState, writeState } from "../../orchestrator/state";
 import { hydrateHandles } from "../../orchestrator/stop";
-import { withWorkspaceLock } from "../../orchestrator/lock";
+import { waitForHolder, withStateLock, withWorkspaceLock } from "../../orchestrator/lock";
 import { isTreeAlive } from "../../runner/process-tree";
 import type { OrchestratorEvent, ServiceState, WorkspaceState } from "../../orchestrator/types";
 import { reportStrayFailures } from "../stray-failures";
@@ -49,26 +49,41 @@ function createRestartEventHandler(workspaceDir: string): (event: OrchestratorEv
   };
 }
 
-export async function requireRunningWorkspace(workspaceDir: string): Promise<WorkspaceState> {
+/** The running workspace's state. With `runId`, only if that `lo1 up` still runs it. */
+export async function requireRunningWorkspace(
+  workspaceDir: string,
+  runId?: string,
+): Promise<WorkspaceState> {
   const state = await readState(workspaceDir);
+  if (state && runId && state.runId !== runId) {
+    throw new RestartError("Another lo1 up has replaced this run");
+  }
+
   if (!state) {
     throw new RestartError("No running workspace found. Start one with lo1 up.", "NoWorkspace");
   }
+
   return state;
 }
 
 /**
  * Checks that a restart can still go ahead once its plugins have loaded, which can take a
- * while. `lo1 up` and `lo1 down` don't wait for a restart, so either can change the run.
+ * while. `lo1 down` goes ahead without a restart that doesn't react when it's told to stop, so
+ * the workspace can have changed.
  */
 export async function assertCanRestart(
+  names: string[],
   state: WorkspaceState,
   workspaceDir: string,
   signal: AbortSignal,
 ): Promise<void> {
   const current = await requireRunningWorkspace(workspaceDir);
   if (signal.aborted) throw new RestartError("Restart interrupted. Nothing was restarted.");
-  if (!isDeepStrictEqual(current, state)) {
+  // Others can change if a hook runs this while `lo1 up` is still starting them.
+  const hasChanged = names.some(
+    (name) => !isDeepStrictEqual(current.services[name], state.services[name]),
+  );
+  if (current.runId !== state.runId || hasChanged) {
     throw new RestartError(
       "Another lo1 command changed this workspace while the plugins were loading. " +
         "Nothing was restarted. Run lo1 restart again.",
@@ -82,15 +97,25 @@ export const restartCommand = new Command("restart")
   .action(async (names: string[]) => {
     const workspaceDir = process.cwd();
     const controller = new AbortController();
-    process.on("SIGINT", () => controller.abort());
-    reportStrayFailures(createRestartEventHandler(workspaceDir));
+    // SIGTERM is how lo1 up stops a hook that's running this.
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, () => controller.abort());
+    }
+    const emit = createRestartEventHandler(workspaceDir);
+    reportStrayFailures(emit);
 
-    // Held from reading the state to writing it, so concurrent restarts
-    // can't overwrite each other's process ids.
+    // Held from reading the state to writing it, so that no other command changes the
+    // workspace meanwhile.
     await withWorkspaceLock(
       workspaceDir,
       () => restartServices(names, workspaceDir, controller.signal),
-      { signal: controller.signal },
+      {
+        purpose: "restart",
+        signal: controller.signal,
+        whileHeld: waitForHolder({ onWaiting: (phase) => emit({ kind: "phase", phase }) }),
+        onStopRequest: () => controller.abort(),
+        onLost: () => controller.abort(),
+      },
     );
   });
 
@@ -138,7 +163,7 @@ export async function restartServices(
   // All of them first, so that a mistake in one is found before any other has restarted.
   const plans = new Map<string, ServicePlan | undefined>();
   for (const name of names) plans.set(name, await planRestart(name, ctx));
-  await assertCanRestart(state, workspaceDir, signal);
+  await assertCanRestart(names, state, workspaceDir, signal);
 
   const current = new Map(hydrateHandles(state).map((handle) => [handle.serviceName, handle]));
   const records = new Map(
@@ -169,7 +194,7 @@ export function createServiceRecord(
   { runId, services }: WorkspaceState,
 ): ServiceRecord {
   let saved: ServiceState | undefined = services[name];
-  const replaceWith = async (next: ServiceState | undefined) => {
+  const replace = async (next: ServiceState | undefined) => {
     const latest = await readState(workspaceDir);
     if (!latest || latest.runId !== runId) return false;
     if (!isDeepStrictEqual(latest.services[name], saved)) return false;
@@ -182,6 +207,8 @@ export function createServiceRecord(
     saved = next;
     return true;
   };
+  const replaceWith = (next: ServiceState | undefined) =>
+    withStateLock(workspaceDir, () => replace(next));
 
   return {
     save: (handle) => replaceWith(buildServiceState([handle])[name]),

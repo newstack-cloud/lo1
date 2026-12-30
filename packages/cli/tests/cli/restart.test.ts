@@ -31,25 +31,40 @@ describe("assertCanRestart", () => {
   afterEach(() => rm(dir, { recursive: true, force: true }));
 
   it("should accept a run that hasn't changed", async () => {
-    await expect(assertCanRestart(state, dir, signal)).resolves.toBeUndefined();
+    await expect(assertCanRestart(["api"], state, dir, signal)).resolves.toBeUndefined();
   });
 
   it("should refuse when lo1 up has replaced the run", async () => {
     await writeState({ ...state, services: { api: { runner: "process", pid: 200 } } }, dir);
 
-    await expect(assertCanRestart(state, dir, signal)).rejects.toThrow(
+    await expect(assertCanRestart(["api"], state, dir, signal)).rejects.toThrow(
       "Another lo1 command changed this workspace",
     );
+  });
+
+  it("should refuse when a newer run's record looks the same", async () => {
+    await writeState({ ...state, runId: "newer-run" }, dir);
+
+    await expect(assertCanRestart(["api"], state, dir, signal)).rejects.toThrow(
+      "Another lo1 command changed this workspace",
+    );
+  });
+
+  it("should accept another service having started, as when a hook of lo1 up runs it", async () => {
+    const web = { runner: "process" as const, pid: 300 };
+    await writeState({ ...state, services: { ...state.services, web } }, dir);
+
+    await expect(assertCanRestart(["api"], state, dir, signal)).resolves.toBeUndefined();
   });
 
   it("should refuse when lo1 down has stopped the run", async () => {
     await removeState(dir);
 
-    await expect(assertCanRestart(state, dir, signal)).rejects.toThrow("No running workspace");
+    await expect(assertCanRestart(["api"], state, dir, signal)).rejects.toThrow("No running workspace");
   });
 
   it("should refuse once interrupted", async () => {
-    await expect(assertCanRestart(state, dir, AbortSignal.abort())).rejects.toThrow(
+    await expect(assertCanRestart(["api"], state, dir, AbortSignal.abort())).rejects.toThrow(
       "Restart interrupted",
     );
   });
@@ -91,6 +106,22 @@ describe("createServiceRecord", () => {
       api: { runner: "process", pid: 300 },
       web: { runner: "process", pid: 200 },
     });
+  });
+
+  it("should keep every process when several restarts save theirs at once", async () => {
+    const names = Array.from({ length: 10 }, (_, i) => `service-${i}`);
+    const services = Object.fromEntries(names.map((name) => [name, previous]));
+    await writeServices(services);
+
+    const saved = await Promise.all(
+      names.map((name) =>
+        createServiceRecord(dir, name, stateWith(services)).save({ ...handle, serviceName: name }),
+      ),
+    );
+
+    expect(saved).toEqual(names.map(() => true));
+    const pids = Object.values((await readState(dir))?.services ?? {}).map(({ pid }) => pid);
+    expect(pids).toEqual(names.map(() => 300));
   });
 
   it("should save nothing once lo1 down has removed the state", async () => {

@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { chmod, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { writeState, readState, removeState } from "../../src/orchestrator/state";
+import { findRunStatus, writeState, readState, removeState } from "../../src/orchestrator/state";
 import type { WorkspaceState } from "../../src/orchestrator/types";
 
 const sampleState: WorkspaceState = {
@@ -56,6 +56,25 @@ describe("state", () => {
       } finally {
         await reader.close();
       }
+    });
+  });
+
+  describe("findRunStatus", () => {
+    beforeEach(async () => {
+      await writeState({ ...sampleState, runId: "this-run" }, dir);
+      await writeFile(join(dir, ".lo1", "compose.generated.yaml"), "services: {}");
+    });
+
+    it("should not call a run stopped because its state can't be read", async () => {
+      await chmod(join(dir, ".lo1", "state.json"), 0o000);
+
+      expect(await findRunStatus(dir, "this-run")).toBe("current");
+    });
+
+    it("should call a run stopped once its state has gone", async () => {
+      await removeState(dir);
+
+      expect(await findRunStatus(dir, "this-run")).toBe("stopped");
     });
   });
 

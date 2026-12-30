@@ -33,7 +33,8 @@ import { trustCaddyCa as defaultTrustCaddyCa } from "../tls/setup";
 import { getAcmeConfig, writeProxyDockerfile } from "../tls/acme";
 import { createPluginLifecycle, type PluginLifecycle } from "../plugin/lifecycle";
 import { execInContainer } from "../runner/exec";
-import { startService as defaultStartService } from "./service";
+import { raceAbort, startService as defaultStartService } from "./service";
+import { withStateLock } from "./lock";
 import { writeState as defaultWriteState } from "./state";
 import { loadWorkspace, OrchestratorError, type LoadedWorkspace } from "./load";
 import { hydrateHandles, isReplaced } from "./stop";
@@ -110,6 +111,7 @@ function createDefaultDeps(): OrchestratorDeps {
     trustCaddyCa: defaultTrustCaddyCa,
     readState: (dir) => import("./state").then((m) => m.readState(dir)),
     writeState: defaultWriteState,
+    withStateLock,
     removeState: (dir) => import("./state").then((m) => m.removeState(dir)),
     findPortConflicts: (config, planned) => findPortConflicts(config, planned),
     initLogDir,
@@ -134,7 +136,9 @@ export async function startWorkspace(
   const timer = createPhaseTimer();
 
   // Before the previous run is stopped, so that a mistake found here leaves it running.
-  const loaded = await loadWorkspace(deps, options, workspaceDir, emit);
+  // Nothing has changed yet, so on Ctrl+C there's no need to wait for a plugin that's planning.
+  const loaded = await raceAbort(loadWorkspace(deps, options, workspaceDir, emit), options.signal);
+  if (loaded === "aborted") throw new OrchestratorError("Startup aborted");
   const { config, dag, registry, plugins, plans, plannedServices } = loaded;
   checkAborted(options.signal);
   await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
@@ -170,6 +174,7 @@ export async function startWorkspace(
   };
   await deps.writeState({ ...baseState, ready: false }, workspaceDir);
   const saveServices = createStateSaver(deps, baseState);
+  options.onStateSaved?.(baseState);
 
   debug("startWorkspace: starting compose phases");
   const infraLogs = await startInfrastructure(
@@ -419,7 +424,7 @@ export function buildServiceState(handles: ServiceHandle[]): Record<string, Serv
 
 /** Saves a starting run's services over what it has already saved. */
 function createStateSaver(
-  deps: Pick<OrchestratorDeps, "readState" | "writeState">,
+  deps: Pick<OrchestratorDeps, "readState" | "writeState" | "withStateLock">,
   baseState: WorkspaceState,
 ) {
   const { runId, workspaceDir } = baseState;
@@ -441,7 +446,7 @@ function createStateSaver(
     lastSaved = services;
   };
   return (services: Record<string, ServiceState>, { ready }: { ready: boolean }) =>
-    save(services, ready);
+    deps.withStateLock(workspaceDir, () => save(services, ready));
 }
 
 type ProcessRecord = ReturnType<typeof createProcessRecord>;

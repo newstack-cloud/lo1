@@ -1,8 +1,62 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Command } from "commander";
-import { stopWorkspace } from "../../orchestrator/stop";
+import { readState } from "../../orchestrator/state";
+import { removeInfrastructure, stopWorkspace } from "../../orchestrator/stop";
 import { createEventFormatter } from "../../output/format";
 import type { OrchestratorEvent } from "../../orchestrator/types";
 import { reportStrayFailures } from "../stray-failures";
+import { acquireLockToStop } from "../teardown";
+
+type DownOptions = {
+  workspaceDir: string;
+  clean: boolean;
+  onEvent: (event: OrchestratorEvent) => void;
+};
+
+/**
+ * Stops the workspace. A `lo1 up` that's still starting, or a restart, is told to stop first,
+ * so that it doesn't bring up anything else.
+ */
+export async function stopEverything({ workspaceDir, clean, onEvent }: DownOptions): Promise<void> {
+  // Every lo1 command that starts something creates this first.
+  if (!existsSync(join(workspaceDir, ".lo1"))) {
+    return onEvent({ kind: "phase", phase: "No running workspace found" });
+  }
+
+  // Another command can stop this, and remove it from the state file, before this has the lock.
+  let lastState = await readState(workspaceDir);
+  let hasWaited = false;
+  const onWaiting = (phase: string) => {
+    hasWaited = true;
+    onEvent({ kind: "phase", phase });
+  };
+
+  const lock = await acquireLockToStop(workspaceDir, {
+    interrupts: ["up", "restart"],
+    onWaiting,
+    whileWaiting: async () => {
+      lastState = (await readState(workspaceDir)) ?? lastState;
+    },
+  });
+
+  try {
+    const wasRunning = hasWaited || lastState !== null;
+    if (!wasRunning || (await readState(workspaceDir))) {
+      return await stopWorkspace({ workspaceDir, clean, onEvent });
+    }
+
+    // The other command has stopped everything, but it won't have been asked to remove volumes.
+    if (clean && lastState) {
+      onEvent({ kind: "phase", phase: "Removing infrastructure (volumes + orphans)" });
+      await removeInfrastructure(lastState, { clean });
+    }
+
+    onEvent({ kind: "phase", phase: "Stopped" });
+  } finally {
+    await lock.release();
+  }
+}
 
 export const downCommand = new Command("down")
   .description("Stop all services and infrastructure")
@@ -16,9 +70,5 @@ export const downCommand = new Command("down")
 
     reportStrayFailures(onEvent);
 
-    await stopWorkspace({
-      workspaceDir: process.cwd(),
-      clean: options.clean === true,
-      onEvent,
-    });
+    await stopEverything({ workspaceDir: process.cwd(), clean: options.clean === true, onEvent });
   });

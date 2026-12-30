@@ -13,8 +13,8 @@ import {
   shutDownOnSignals,
   startWatching,
   sudoReasons,
-  teardown,
 } from "../../src/cli/commands/up";
+import { teardown } from "../../src/cli/teardown";
 import type { PlannedServices } from "../../src/discovery/ports";
 import { startProcess } from "../../src/runner/process";
 import type { ServiceHandle } from "../../src/orchestrator/service";
@@ -176,6 +176,8 @@ describe("teardown", () => {
 
     await teardown({
       workspaceDir: dir,
+      runId: "this-run",
+      lost: new AbortController(),
       loaded: false,
       skipTeardown: false,
       clean: false,
@@ -198,12 +200,21 @@ describe("teardown", () => {
         stop: () => Promise.reject(new Error("not permitted")),
       };
       await writeState(
-        { workspaceName: "shop", projectName: "lo1-shop", fileArgs: [], workspaceDir: dir, services: {} },
+        {
+          runId: "this-run",
+          workspaceName: "shop",
+          projectName: "lo1-shop",
+          fileArgs: [],
+          workspaceDir: dir,
+          services: {},
+        },
         dir,
       );
 
       await teardown({
         workspaceDir: dir,
+        runId: "this-run",
+        lost: new AbortController(),
         loaded: true,
         handles: [failing],
         skipTeardown: false,
@@ -230,6 +241,7 @@ describe("teardown", () => {
       stop: async () => void stopped.push(serviceName),
     });
     const state = {
+      runId: "this-run",
       workspaceName: "shop",
       projectName: "lo1-shop",
       fileArgs: [],
@@ -247,6 +259,8 @@ describe("teardown", () => {
 
       await teardown({
         workspaceDir: dir,
+        runId: "this-run",
+        lost: new AbortController(),
         loaded: true,
         handles: [handle("api", "process"), handle("db", "compose")],
         skipTeardown: true,
@@ -291,7 +305,11 @@ describe("startWatching", () => {
       compose: { projectName: "lo1-shop", fileArgs: [], cwd: "/ws" },
     } as unknown as Parameters<typeof startWatching>[0];
 
-    const watcher = startWatching(result, "/ws", new AbortController().signal, (e) => events.push(e));
+    const watcher = startWatching(result, {
+      workspaceDir: "/ws",
+      signal: new AbortController().signal,
+      onEvent: (e) => events.push(e),
+    });
 
     expect(watcher).toBeUndefined();
     expect(events).toContainEqual({
@@ -309,6 +327,8 @@ describe("startWatching", () => {
     changes?: Partial<ServiceConfig>;
     /** Whether the workspace is still running when the watcher asks. */
     isRunning?: boolean;
+    /** The run that the state file belongs to when the watcher asks. */
+    runId?: string;
   };
 
   /** Watches `db`, a plugin's process, until lo1 has dealt with every signal. */
@@ -318,6 +338,7 @@ describe("startWatching", () => {
     plugin: overrides,
     changes,
     isRunning = true,
+    runId = "this-run",
   }: WatchedRun) {
     const dir = await mkdtemp(join(tmpdir(), "lo1-watch-"));
     const signalled = Promise.withResolvers<void>();
@@ -346,12 +367,17 @@ describe("startWatching", () => {
       const lo1Yaml = { version: "1", name: "shop", services: { db } };
       await writeFile(join(dir, "lo1.yaml"), JSON.stringify(lo1Yaml));
       const { compose, plannedServices } = started;
-      const state = { ...compose, workspaceName: "shop", workspaceDir: dir, plannedServices };
+      const state = { ...compose, runId, workspaceName: "shop", workspaceDir: dir, plannedServices };
       const services = { web: { runner: "process" as const, pid: 99_999_999 } };
       if (isRunning) await writeState({ ...state, services }, dir);
 
       const events: OrchestratorEvent[] = [];
-      const watcher = startWatching(started, dir, new AbortController().signal, (e) => events.push(e));
+      const watcher = startWatching(started, {
+        workspaceDir: dir,
+        runId: "this-run",
+        signal: new AbortController().signal,
+        onEvent: (e) => events.push(e),
+      });
       await signalled.promise;
       await watcher?.stop();
       const [handle] = started.handles;
@@ -387,6 +413,23 @@ describe("startWatching", () => {
     expect(events).toContainEqual({
       kind: "error",
       message: expect.stringContaining("No running workspace found"),
+    });
+  });
+
+  it("should leave the services of a newer lo1 up alone", async () => {
+    const plan = mock(() => ({ run: { kind: "process" as const, command: "sleep 30" } }));
+
+    const { events, handle } = await watchOnce({
+      action: "restart",
+      plugin: { plan },
+      runId: "newer-run",
+    });
+
+    expect(plan).not.toHaveBeenCalled();
+    expect(handle).toBeUndefined();
+    expect(events).toContainEqual({
+      kind: "error",
+      message: 'Restarting "db" failed: Another lo1 up has replaced this run',
     });
   });
 

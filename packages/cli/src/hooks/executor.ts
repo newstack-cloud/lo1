@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { platform } from "node:os";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
+import { lockVariables } from "../orchestrator/lock";
 import { followLines } from "../output/line-buffer";
 import { stopCommand } from "../runner/process-tree";
 
@@ -68,7 +69,7 @@ export async function executeHook(
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined) mergedEnv[k] = v;
   }
-  Object.assign(mergedEnv, options.env);
+  Object.assign(mergedEnv, options.env, lockVariables());
 
   const child = spawnFn(cmd, args, {
     cwd: options.cwd,

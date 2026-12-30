@@ -13,7 +13,7 @@ export type WatchHandle = {
 };
 
 export type WatchOptions = {
-  /** Runs each restart or preparation exclusively, e.g. under the workspace state lock. */
+  /** Runs each restart or preparation exclusively, e.g. under the workspace's lock. */
   runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
   /**
    * Reads the config again before acting on a signal, inside `runExclusive`, as `lo1 restart`
