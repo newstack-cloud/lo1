@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve, isAbsolute, win32 } from "node:path";
+import { join, resolve, win32 } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
 import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
@@ -413,10 +413,25 @@ function resolveShortFormMount(mount: string, serviceDir: string): string {
   return resolveHostPath(host, serviceDir) + mount.slice(host.length);
 }
 
+const REMOTE_BUILD_CONTEXT = /^([a-z][a-z\d+.-]*:\/\/|git@|github\.com\/)/i;
+
+function resolveBuildContext(context: string, serviceDir: string): string {
+  if (REMOTE_BUILD_CONTEXT.test(expandLeadingVariables(context))) return context;
+  return resolveHostPath(context, serviceDir);
+}
+
+type EnvFile = string | { path: string; [option: string]: unknown };
+
+function resolveEnvFile(file: EnvFile, serviceDir: string): EnvFile {
+  if (typeof file === "string") return resolveHostPath(file, serviceDir);
+  return { ...file, path: resolveHostPath(file.path, serviceDir) };
+}
+
 type ParsedComposeService = {
-  build?: { context?: string };
+  build?: string | { context?: string };
+  extends?: unknown;
   volumes?: (string | LongFormMount)[];
-  env_file?: string | string[];
+  env_file?: string | EnvFile[];
   environment?: string[] | Record<string, string | number | boolean | null>;
   extra_hosts?: ExtraHosts;
   network_mode?: string;
@@ -435,9 +450,13 @@ type ParsedComposeDoc = {
  * merged with compose files from other directories.
  */
 function resolveComposePaths(svc: ParsedComposeService, serviceDir: string): void {
-  // build.context is always relative to compose file's directory
-  if (svc.build?.context && !isAbsolute(svc.build.context)) {
-    svc.build.context = resolve(serviceDir, svc.build.context);
+  if (typeof svc.build === "string") {
+    svc.build = resolveBuildContext(svc.build, serviceDir);
+  } else if (svc.build?.context) {
+    svc.build.context = resolveBuildContext(svc.build.context, serviceDir);
+  } else if (svc.build && svc.build.context === undefined && !svc.extends) {
+    // Compose would use the project directory. With `extends`, the context may be inherited.
+    svc.build.context = serviceDir;
   }
 
   if (Array.isArray(svc.volumes)) {
@@ -448,11 +467,10 @@ function resolveComposePaths(svc: ParsedComposeService, serviceDir: string): voi
     );
   }
 
-  // Resolve env_file paths
   if (Array.isArray(svc.env_file)) {
-    svc.env_file = svc.env_file.map((f) => (isAbsolute(f) ? f : resolve(serviceDir, f)));
-  } else if (typeof svc.env_file === "string" && !isAbsolute(svc.env_file)) {
-    svc.env_file = resolve(serviceDir, svc.env_file);
+    svc.env_file = svc.env_file.map((file) => resolveEnvFile(file, serviceDir));
+  } else if (svc.env_file) {
+    svc.env_file = resolveHostPath(svc.env_file, serviceDir);
   }
 }
 
