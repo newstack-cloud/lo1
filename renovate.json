@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "platformAutomerge is off so that Renovate itself waits for the checks to pass: main has no required checks for GitHub's auto-merge to wait for.",
+  "extends": ["github>newstack-cloud/renovate-config"],
+  "platformAutomerge": false,
+  "packageRules": [
+    {
+      "description": "release-please linked-versions sets these versions.",
+      "matchPackageNames": ["/^@lo1//"],
+      "enabled": false
+    },
+    {
+      "description": "Without this, Renovate opens no PR for a release that a ^ range in package.json already allows.",
+      "matchManagers": ["bun"],
+      "matchDepTypes": ["dependencies", "devDependencies"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Most compromised npm releases are found and removed within days, so wait before merging one unattended.",
+      "matchManagers": ["bun"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "One weekly PR. The packages share one linked version, so it has no commit scope.",
+      "matchManagers": ["bun"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "npm dependencies"
+    },
+    {
+      "description": "Held for review: no pull request runs these workflows, and they can publish to npm or hold Renovate's token. They need their own group, or they would hold back the other actions.",
+      "matchManagers": ["github-actions"],
+      "matchFileNames": [".github/workflows/release-please.yml", ".github/workflows/renovate.yml"],
+      "groupName": "release and renovate workflows",
+      "automerge": false
+    },
+    {
+      "description": "The Node version lo1 supports, in engines and the workflows, is a deliberate choice.",
+      "matchDepNames": ["node"],
+      "enabled": false
+    }
+  ]
+}

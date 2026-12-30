@@ -18,7 +18,7 @@ this file and the repo's own docs cover what a contribution needs.
 |---|---|
 | `packages/cli` | The `lo1` command: config, dependency graph, compose and process runners, proxy, hosts file, TLS, `doctor` |
 | `packages/sdk` | Plugin SDK: types, Zod config schemas, and the generated JSON Schema in `schemas/` |
-| `plugins/` | Home for first-party plugins, one package each; empty until the planned AWS and Postgres plugins. A new one also needs adding to the release-please config and manifest, the package loops in `release-please.yml`, `dependabot.yml` and the commit scopes |
+| `plugins/` | Home for first-party plugins, one package each; empty until the planned AWS and Postgres plugins. A new one also needs adding to the release-please config and manifest, the package loops in `release-please.yml` and the commit scopes |
 | `examples/shop` | An example workspace; separate Node projects with their own `npm test`, outside `bun test`, though `packages/cli/tests/config/examples.test.ts` validates each example's `lo1.yaml` |
 
 ## Checks
@@ -87,6 +87,9 @@ Running the built CLI acts on the host, not just the repo:
 - Prettier (100 columns, double quotes, trailing commas) and ESLint (`_` prefix for unused
   variables) set the code style; the newstack plugin's `typescript-standards-lo1` skill has the
   rest.
+- Dependency updates: Renovate opens them, and merges all but npm majors and the release and
+  Renovate workflows' actions ("Dependency updates" in [CONTRIBUTING.md](CONTRIBUTING.md)).
+  Don't add a `.github/dependabot.yml`, which would duplicate its pull requests.
 
 ## Safety
 
