@@ -134,10 +134,10 @@ export type ServicePlan = {
    */
   outputs?(from: Viewpoint): Record<string, string | undefined>;
   /**
-   * Variables for the services that list this one in `dependsOn`. A value set in
-   * a service's own `env` wins. Two dependencies that set one variable to
+   * Variables for the services that list this one in `dependsOn`. A value that a service's
+   * own `env` or plan sets wins. Otherwise, two dependencies that set one variable to
    * different values are an error. As for `outputs`, use `from.resolve` for references. One
-   * that is `undefined` is left out.
+   * that is `undefined` is left out. Names can't start with `LO1_`; use `outputs` for those.
    */
   dependentEnv?(from: Viewpoint): Record<string, string | undefined>;
 };
