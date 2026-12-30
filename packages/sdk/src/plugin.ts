@@ -107,6 +107,9 @@ export type PluginService<Config = unknown> = {
    * `environment`, a process's `command` and `env`, a `TaskSpec`'s `command` and
    * `env`, and the `env` given to `exec`. Elsewhere, use `resolve` in `Viewpoint`,
    * `BeforeStartContext` or `PrepareContext`. `plan` and `watch` can't read a reference's value.
+   * A variable that refers to a skipped service is left out. In a command or an entrypoint,
+   * that's an error.
+   * `$${{ }}` stands for a literal `${{ }}` wherever references are filled in.
    */
   config: Config;
   /** `seed/<service name>` in the workspace, absolute. Unset when it doesn't exist. */
@@ -117,23 +120,32 @@ export type PluginService<Config = unknown> = {
 export type ServicePlan = {
   run: ContainerRun | ProcessRun;
   /**
-   * Values that `${{ <service>.<output> }}` in `lo1.yaml` can refer to. lo1 doesn't
-   * look for references in what this returns; use `from.resolve`. Services whose
-   * outputs depend on each other are an error.
+   * Values that `${{ <service>.<output> }}` in `lo1.yaml` can refer to. A name can have
+   * letters, digits, `.`, `-` and `_`. Services that list this one in `dependsOn` also get
+   * each as a variable, such as `LO1_SERVICE_DB_ADMIN_URL` for `adminUrl` of `db`.
+   *
+   * Every service with a port already has `url`, `host` and `port`, and `proxyUrl` if the
+   * proxy serves it. A value here replaces lo1's. lo1 calls this several times, including
+   * before anything has started, and doesn't look for references in what it returns; use
+   * `from.resolve`. Services whose outputs depend on each other are an error.
+   *
+   * Give `undefined` for an output that has no value, such as one that needs a skipped
+   * service. A variable that refers to it is left out.
    */
-  outputs?(from: Viewpoint): Record<string, string>;
+  outputs?(from: Viewpoint): Record<string, string | undefined>;
   /**
    * Variables for the services that list this one in `dependsOn`. A value set in
    * a service's own `env` wins. Two dependencies that set one variable to
-   * different values are an error. As for `outputs`, use `from.resolve` for references.
+   * different values are an error. As for `outputs`, use `from.resolve` for references. One
+   * that is `undefined` is left out.
    */
-  dependentEnv?(from: Viewpoint): Record<string, string>;
+  dependentEnv?(from: Viewpoint): Record<string, string | undefined>;
 };
 
 /**
  * The service as seen by whatever is connecting to it. A process on the host and
  * a container reach the same service at different addresses, so lo1 asks for
- * outputs once for each.
+ * outputs separately for each.
  */
 export type Viewpoint = {
   /**
@@ -144,8 +156,12 @@ export type Viewpoint = {
   /**
    * Fills in the `${{ <service>.<output> }}` references in a setting, with
    * addresses that work from here. Other text is unchanged.
+   *
+   * Gives `undefined` if a service it refers to is skipped, or has no value for that output.
+   * Check for that before putting the result in a longer text. Throws for a mistake, such as
+   * a service that isn't in `lo1.yaml`.
    */
-  resolve(text: string): string;
+  resolve(text: string): string | undefined;
   /** The service's URL through the proxy, when it has one. */
   proxyUrl?: string;
 };
@@ -181,6 +197,10 @@ export type ContainerPort = {
 /** A command that lo1 runs on the host, in the service's directory. */
 export type ProcessRun = {
   kind: "process";
+  /**
+   * Run through a shell. A reference is filled in as it is, unquoted, so one whose
+   * value may hold `&` or a password belongs in `env`.
+   */
   command: string;
   env?: Record<string, string>;
 };
@@ -257,8 +277,13 @@ export type BeforeStartContext<Config = unknown> = PluginService<Config> & {
    *
    * Give a container's key in the plan, such as `main`, for addresses that work
    * from inside it, such as a callback URL that an emulator will call.
+   *
+   * Gives `undefined` if a service it refers to is skipped, or has no value for that output.
+   * Carry on without what needs it if you can, such as a subscription to that service, or
+   * throw an error that names the setting. Throws for a mistake, such as a service that
+   * isn't in `lo1.yaml`.
    */
-  resolve(text: string, container?: string): string;
+  resolve(text: string, container?: string): string | undefined;
   /**
    * Runs one named piece of work, and reports its result and how long it took.
    * If `run` throws, the error is reported against `title` and thrown again, so
@@ -269,9 +294,13 @@ export type BeforeStartContext<Config = unknown> = PluginService<Config> & {
    * Runs a command the user configured, such as a migration. `env` returns extra
    * variables for it, given the addresses that work where the command runs. lo1
    * doesn't look for references in what it returns; use `from.resolve`. The task's
-   * own `env` wins. Throws if the command exits non-zero.
+   * own `env` wins, and a variable that is `undefined` is left out. Throws if the command
+   * exits non-zero.
    */
-  task(spec: TaskSpec, env?: (from: Viewpoint) => Record<string, string>): Promise<void>;
+  task(
+    spec: TaskSpec,
+    env?: (from: Viewpoint) => Record<string, string | undefined>,
+  ): Promise<void>;
   logger: Logger;
   /** Aborted when the user interrupts lo1. */
   signal: AbortSignal;
@@ -280,7 +309,7 @@ export type BeforeStartContext<Config = unknown> = PluginService<Config> & {
 /** What `prepare` and actions receive: a healthy service, and the means to work on it. */
 export type PrepareContext<Config = unknown> = BeforeStartContext<Config> & {
   /** The plan's outputs, with addresses that work from the plugin's own code. */
-  outputs: Record<string, string>;
+  outputs: Record<string, string | undefined>;
   /**
    * Runs a command, without a shell, in one of the service's containers.
    * `container` is its key in the plan, such as `main`. References are filled in
