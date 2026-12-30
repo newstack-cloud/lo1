@@ -1,6 +1,7 @@
 import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { replaceFile } from "../files";
+import { retry } from "../retry";
 import type { WorkspaceState } from "./types";
 
 const STATE_FILE = "state.json";
@@ -15,11 +16,20 @@ export async function writeState(state: WorkspaceState, workspaceDir = "."): Pro
 
 export async function readState(workspaceDir = "."): Promise<WorkspaceState | null> {
   try {
-    const raw = await readFile(statePath(workspaceDir), "utf-8");
-    return JSON.parse(raw) as WorkspaceState;
+    const content = await retry(() => readFile(statePath(workspaceDir), "utf-8"), {
+      attempts: 5,
+      delayMs: 20,
+      shouldRetry: isFileBusy,
+    });
+    return JSON.parse(content) as WorkspaceState;
   } catch {
     return null;
   }
+}
+
+/** Windows can't read a file at the moment it's being replaced. */
+function isFileBusy(err: unknown): boolean {
+  return ["EPERM", "EBUSY", "EACCES"].includes((err as NodeJS.ErrnoException).code ?? "");
 }
 
 export async function removeState(workspaceDir = "."): Promise<void> {
