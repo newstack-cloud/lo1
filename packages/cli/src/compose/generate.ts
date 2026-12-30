@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve, isAbsolute } from "node:path";
+import { join, resolve, isAbsolute, win32 } from "node:path";
 import { platform } from "node:os";
 import { dump as toYaml, load as parseYaml } from "js-yaml";
 import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
@@ -340,16 +340,82 @@ function buildFileArgs(config: WorkspaceConfig): string[] {
 }
 
 /**
- * Determines if a volume host path is a relative file path (not a named volume).
- * Named volumes are bare names like "data_volume", relative paths start with . or ..
+ * Determines if the first part of a volume mount is a path (not a named volume).
+ * Named volumes are bare names like "data_volume".
  */
-function isRelativeHostPath(host: string): boolean {
+function isHostPath(host: string): boolean {
   return host.startsWith(".") || host.includes("/");
+}
+
+// Matches `$NAME`, and the start of `${NAME}` and `${NAME:-default}`.
+const LEADING_VARIABLE = /^\$(?:(\w+)|\{(\w+)(:?)([-?+]?))/;
+
+/** Finds the `}` that closes a variable, skipping the variables inside its default. */
+function findClosingBrace(text: string, start: number): number {
+  let depth = 1;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    if (text[i] === "}") depth--;
+    if (depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Fills in the variables or defaults that a path starts with, such as `${SRC_DIR:-./src}`. */
+function expandLeadingVariables(path: string): string {
+  const match = LEADING_VARIABLE.exec(path);
+  if (!match) return path;
+
+  const [opening, plainName, bracedName, colon, operator] = match;
+  const end = plainName ? opening.length : findClosingBrace(path, opening.length);
+  if (end === -1) return path;
+
+  const alternative = path.slice(opening.length, end);
+  const rest = path.slice(plainName ? end : end + 1);
+  const value = process.env[plainName ?? bracedName];
+  // With the colon, an empty value counts as missing too.
+  const isMissing = value === undefined || (colon === ":" && value === "");
+  // `+` is the reverse of `-`: its text is used when the variable has a value.
+  const usesAlternative = operator === "+" ? !isMissing : isMissing;
+  if (usesAlternative) return expandLeadingVariables(alternative + rest);
+  // Compose doesn't expand variables inside a value.
+  return value ? value + rest : expandLeadingVariables(rest);
+}
+
+/**
+ * Resolves a path in a service's Compose file against the service's directory. Variables are
+ * only looked up to tell whether the path is absolute: they stay in it for Compose to expand.
+ */
+function resolveHostPath(path: string, serviceDir: string): string {
+  const expanded = expandLeadingVariables(path);
+  // Compose expands `~`.
+  if (expanded === "" || expanded.startsWith("~")) return path;
+  // The Windows rules also cover `/src`, and lo1 can be given `C:\src` when it runs in WSL.
+  if (win32.isAbsolute(expanded)) return path;
+  // `resolve` would take the `..` in `${DIR:-../src}` for a folder of its own.
+  return path.includes("$") ? `${serviceDir}/${path}` : resolve(serviceDir, path);
+}
+
+type LongFormMount = { type?: string; source?: string; [option: string]: unknown };
+
+function resolveLongFormMount(mount: LongFormMount, serviceDir: string): LongFormMount {
+  if (mount.type !== "bind" || !mount.source) return mount;
+  return { ...mount, source: resolveHostPath(mount.source, serviceDir) };
+}
+
+function resolveShortFormMount(mount: string, serviceDir: string): string {
+  const [host, target] = expandLeadingVariables(mount).split(":");
+  const isAnonymousVolume = target === undefined;
+  if (isAnonymousVolume || !isHostPath(host)) return mount;
+
+  // A variable's default can have a colon in it, so these are resolved without splitting them.
+  if (mount.includes("$")) return resolveHostPath(mount, serviceDir);
+  return resolveHostPath(host, serviceDir) + mount.slice(host.length);
 }
 
 type ParsedComposeService = {
   build?: { context?: string };
-  volumes?: (string | Record<string, unknown>)[];
+  volumes?: (string | LongFormMount)[];
   env_file?: string | string[];
   environment?: string[] | Record<string, string | number | boolean | null>;
   extra_hosts?: ExtraHosts;
@@ -363,8 +429,8 @@ type ParsedComposeDoc = {
 };
 
 /**
- * Resolves relative paths in a compose service definition to absolute paths
- * based on the service's source directory. This allows per-service compose files
+ * Resolves the build context, volumes and env files of a compose service against
+ * the service's source directory. This allows per-service compose files
  * to use natural relative paths (e.g., `.:/app`, `env_file: .env`) while being
  * merged with compose files from other directories.
  */
@@ -374,18 +440,12 @@ function resolveComposePaths(svc: ParsedComposeService, serviceDir: string): voi
     svc.build.context = resolve(serviceDir, svc.build.context);
   }
 
-  // Resolve host paths in volume mounts
   if (Array.isArray(svc.volumes)) {
-    svc.volumes = svc.volumes.map((v) => {
-      if (typeof v !== "string") return v;
-      const parts = v.split(":");
-      if (parts.length < 2) return v; // anonymous volume like /app/node_modules
-      const host = parts[0];
-      if (isAbsolute(host)) return v; // already absolute
-      if (!isRelativeHostPath(host)) return v; // named volume
-      parts[0] = resolve(serviceDir, host);
-      return parts.join(":");
-    });
+    svc.volumes = svc.volumes.map((mount) =>
+      typeof mount === "string"
+        ? resolveShortFormMount(mount, serviceDir)
+        : resolveLongFormMount(mount, serviceDir),
+    );
   }
 
   // Resolve env_file paths
@@ -436,10 +496,9 @@ export function joinWorkspaceNetwork(svc: ParsedComposeService, netId: string): 
 }
 
 /**
- * Reads per-service compose files, resolves all relative paths to absolute
- * based on each service's directory, and writes resolved copies to .lo1/.
- * This ensures Docker Compose path resolution works correctly regardless
- * of the project directory.
+ * Reads per-service compose files, resolves their build contexts, volumes and
+ * env files against each service's directory, and writes the copies to .lo1/,
+ * since Docker Compose would resolve them against the project directory.
  */
 export async function preprocessServiceComposeFiles(
   config: WorkspaceConfig,
