@@ -1,4 +1,8 @@
 import { describe, it, expect, mock } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { executeHook, HookError, type SpawnFn, type HookOutput } from "../../src/hooks/executor";
@@ -167,5 +171,40 @@ describe("executeHook with a real shell", () => {
     expect(outputs).toContainEqual({ stream: "stdout", text: "two" });
     expect(outputs).toContainEqual({ stream: "stderr", text: "three" });
     expect(outputs).toHaveLength(3);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("interrupting a hook", () => {
+  it("should stop everything the hook ran before it reports the interruption", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lo1-hook-"));
+    const controller = new AbortController();
+    try {
+      // `trap` makes it take a moment to stop, as a migration would.
+      const inner = `trap 'sleep 0.3; touch cleaned-up; exit' TERM; touch started; sleep 60 & wait`;
+      await writeFile(join(dir, "inner.sh"), inner);
+      const hook = executeHook("api:preStart", "sh inner.sh > /dev/null 2>&1; touch carried-on", {
+        cwd: dir,
+        env: {},
+        signal: controller.signal,
+      });
+      while (!existsSync(join(dir, "started"))) await new Promise((r) => setTimeout(r, 10));
+
+      controller.abort();
+
+      await expect(hook).rejects.toThrow('Hook "api:preStart" was interrupted');
+      expect(existsSync(join(dir, "cleaned-up"))).toBe(true);
+      expect(existsSync(join(dir, "carried-on"))).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("should not start a hook once interrupted", async () => {
+    const spawnFn = makeSpawnFn(0);
+    const options = { cwd: "/app", env: {}, signal: AbortSignal.abort() };
+
+    await expect(executeHook("api:preStop", "true", options, spawnFn)).rejects.toThrow("interrupted");
+
+    expect(spawnFn).not.toHaveBeenCalled();
   });
 });
