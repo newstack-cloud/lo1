@@ -53,6 +53,27 @@ describe("buildEndpointRegistry", () => {
     expect(usersEndpoint.externalUrl).toBe("http://localhost:8080");
   });
 
+  it("should use a service's scheme in its urls", () => {
+    const cache: ServiceConfig = {
+      type: "service",
+      path: ".",
+      port: 6379,
+      scheme: "redis",
+      mode: "container",
+      dependsOn: [],
+    };
+    const config = makeConfig({ proxy: { enabled: true, tld: "local" }, services: { cache } });
+    const registry = buildEndpointRegistry(config);
+
+    const fromHost = buildDiscoveryEnvVars(registry, "host");
+    const fromContainer = buildDiscoveryEnvVars(registry, "container");
+
+    expect(fromHost.LO1_SERVICE_CACHE_URL).toBe("redis://localhost:6379");
+    expect(fromContainer.LO1_SERVICE_CACHE_URL).toBe("redis://cache:6379");
+    // The proxy only serves HTTP.
+    expect(fromHost.LO1_SERVICE_CACHE_PROXY_URL).toStartWith("http://");
+  });
+
   it("should exclude portless services", () => {
     const config = makeConfig({
       services: {
@@ -331,4 +352,35 @@ describe("buildServiceEnv", () => {
 
     expect(env["ENDPOINT"]).toBe("http://orders-api:8081/v1");
   });
+});
+
+describe("buildServiceEnv with variables that a plan sets", () => {
+  const config = makeConfig();
+  const registry = buildEndpointRegistry(config);
+  const build = (env: Record<string, string>, plannedEnv: Record<string, string>) => {
+    const problems: string[] = [];
+    const service = { ...config.services["users-api"], env };
+    const built = buildServiceEnv("users-api", service, config, registry, {}, "host", {
+      plannedEnv,
+      onProblem: (variable) => problems.push(variable),
+    });
+    return { env: built, problems };
+  };
+
+  it("should not mind a reference that the service's own env replaces", () => {
+    const { env, problems } = build({ KEY: "own" }, { KEY: "${{ missing.url }}" });
+
+    expect(env.KEY).toBe("own");
+    expect(problems).toEqual([]);
+  });
+
+  it.each(["KEY", "LO1_SERVICE_ORDERS_API_URL"])(
+    "should leave out the service's own %s if it can't be filled in, not use a weaker one",
+    (variable) => {
+      const { env, problems } = build({ [variable]: "${{ missing.url }}" }, { KEY: "planned" });
+
+      expect(env[variable]).toBeUndefined();
+      expect(problems).toEqual([variable]);
+    },
+  );
 });

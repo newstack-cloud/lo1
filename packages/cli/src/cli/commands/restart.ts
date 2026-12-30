@@ -3,10 +3,16 @@ import { isDeepStrictEqual } from "node:util";
 import { Command } from "commander";
 import type { ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../../config/loader";
+import { checkReferences } from "../../discovery/check-references";
 import { buildEndpointRegistry } from "../../discovery/registry";
 import { appendLog } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
-import { applyModeOverride, loadNeededPlugins } from "../../orchestrator/load";
+import {
+  applyStartOptions,
+  loadNeededPlugins,
+  loadPlans,
+  type StartedWith,
+} from "../../orchestrator/load";
 import {
   defaultRestartDeps,
   planRestart,
@@ -119,16 +125,14 @@ export const restartCommand = new Command("restart")
     );
   });
 
-/** `lo1.yaml` as it is now, with the running workspace's `--mode`. */
+/** `lo1.yaml` as it is now, with the running workspace's `--mode` and `--services`. */
 export async function loadRestartConfig(
   names: string[],
   workspaceDir: string,
-  modeOverride: WorkspaceState["modeOverride"],
+  startedWith: StartedWith,
 ): Promise<WorkspaceConfig> {
-  const config = applyModeOverride(
-    await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml")),
-    modeOverride,
-  );
+  const declared = await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml"));
+  const config = applyStartOptions(declared, startedWith, names);
   validateRestartTargets(names, config);
   return config;
 }
@@ -140,18 +144,24 @@ export async function restartServices(
   deps = defaultRestartDeps,
 ): Promise<void> {
   const state = await requireRunningWorkspace(workspaceDir);
-  const config = await loadRestartConfig(names, workspaceDir, state.modeOverride);
+  const config = await loadRestartConfig(names, workspaceDir, state);
 
   const emit = createRestartEventHandler(workspaceDir);
-  const loaded = await untilInterrupted(
-    loadNeededPlugins(names, config, workspaceDir, emit),
-    signal,
-  );
   const plannedServices = state.plannedServices ?? {};
+  const load = async () => {
+    const needed = await loadNeededPlugins(names, config, workspaceDir, emit);
+    // `planRestart` plans the others, since it also checks that a restart can apply the plan.
+    return loadPlans(needed, { plannedServices, workspaceDir, emit, except: names });
+  };
+  const loaded = await untilInterrupted(load(), signal);
   const ctx: RestartContext = {
-    ...loaded,
+    config: loaded.config,
+    plugins: loaded.plugins,
     workspaceDir,
-    registry: buildEndpointRegistry(config, plannedServices),
+    registry: {
+      ...buildEndpointRegistry(loaded.config, plannedServices, loaded.plans),
+      planFailures: loaded.planFailures,
+    },
     plannedServices,
     pluginEnvVars: state.pluginEnvVars ?? {},
     compose: { projectName: state.projectName, fileArgs: state.fileArgs, cwd: workspaceDir },
@@ -162,7 +172,12 @@ export async function restartServices(
   };
   // All of them first, so that a mistake in one is found before any other has restarted.
   const plans = new Map<string, ServicePlan | undefined>();
-  for (const name of names) plans.set(name, await planRestart(name, ctx));
+  for (const name of names) {
+    const plan = await planRestart(name, ctx);
+    plans.set(name, plan);
+    if (plan) ctx.registry.plans.set(name, plan);
+  }
+  checkReferences(ctx.registry, names);
   await assertCanRestart(names, state, workspaceDir, signal);
 
   const current = new Map(hydrateHandles(state).map((handle) => [handle.serviceName, handle]));

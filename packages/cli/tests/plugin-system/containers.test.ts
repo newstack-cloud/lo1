@@ -266,14 +266,20 @@ describe("the ports a plugin plans", () => {
   it("should give a service's own Compose file the plan's address too", async () => {
     await createPlannedWorkspace(fixturePlan(), {
       services: {
-        worker: { type: "service", path: ".", mode: "container", compose: "worker.yaml" },
+        worker: {
+          type: "service",
+          path: ".",
+          mode: "container",
+          compose: "worker.yaml",
+          dependsOn: ["db"],
+        },
       },
       files: { "worker.yaml": "services: { worker: { image: 'worker:1' } }" },
     });
 
     await workspace.up({ withoutRunning: true });
 
-    expect(await workspace.read(".lo1/worker.compose.yaml")).toContain("http://db:5432");
+    expect(await workspace.read(".lo1/worker.compose.yaml")).toContain("fixture://db:5432");
   });
 
   it("should save where a planned service listens for later commands", async () => {
@@ -281,7 +287,7 @@ describe("the ports a plugin plans", () => {
 
     const { plannedServices } = await workspace.up({ withoutRunning: true });
 
-    const planned = { db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } } } };
+    const planned = { db: { kind: "containers", containers: ["db"], ports: { main: { container: "db", port: 5432, hostPort: 15432 } }, setsUrl: true } };
     expect(plannedServices).toEqual(planned as PlannedServices);
     expect(JSON.parse(await workspace.read(".lo1/state.json")).plannedServices).toEqual(planned);
   });

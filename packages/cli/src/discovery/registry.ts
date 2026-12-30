@@ -1,6 +1,24 @@
-import type { WorkspaceConfig, ServiceConfig } from "@lo1/sdk";
+import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import { createLog } from "../debug";
-import { serviceAddress, type PlannedServices } from "./ports";
+import type { ServicePlans } from "../compose/plan";
+import { getMessage } from "../plugin/import";
+import {
+  findPlannedService,
+  HOST_GATEWAY,
+  serviceAddress,
+  type Consumer,
+  type PlannedServices,
+} from "./ports";
+import { mapValues, without } from "../records";
+import {
+  fillReferences,
+  fillVariables,
+  pluginOutputs,
+  ServiceReferenceError,
+  setsOwnUrl,
+  type ReferenceSource,
+  type VariableHandlers,
+} from "./references";
 
 const debug = createLog("discovery");
 
@@ -8,6 +26,8 @@ export type ServiceEndpoint = {
   name: string;
   port: number;
   hostPort: number;
+  /** What its URLs start with, except the proxy's. */
+  scheme: string;
   internalUrl: string;
   externalUrl: string;
   proxyUrl: string;
@@ -15,7 +35,7 @@ export type ServiceEndpoint = {
   mode: "dev" | "container";
 };
 
-export type EndpointRegistry = {
+export type EndpointRegistry = ReferenceSource & {
   endpoints: Map<string, ServiceEndpoint>;
 };
 
@@ -26,11 +46,12 @@ export function toEnvKey(name: string): string {
 export function buildEndpointRegistry(
   config: WorkspaceConfig,
   planned: PlannedServices = {},
+  plans: ServicePlans = new Map(),
 ): EndpointRegistry {
   const endpoints = new Map<string, ServiceEndpoint>();
   const tld = config.proxy?.tld ?? "local";
   const tlsEnabled = config.proxy?.tls?.enabled === true;
-  const scheme = tlsEnabled ? "https" : "http";
+  const proxyScheme = tlsEnabled ? "https" : "http";
 
   debug("buildEndpointRegistry: %d services", Object.keys(config.services).length);
 
@@ -39,23 +60,31 @@ export function buildEndpointRegistry(
     if (!address) continue;
 
     const { container, port, hostPort, mode } = address;
+    const scheme = service.scheme ?? "http";
     endpoints.set(name, {
       name,
       port,
       hostPort,
-      internalUrl: `http://${container}:${port}`,
-      externalUrl: `http://localhost:${hostPort}`,
-      proxyUrl: `${scheme}://${name}.${config.name}.${tld}`,
+      scheme,
+      internalUrl: `${scheme}://${container}:${port}`,
+      externalUrl: `${scheme}://localhost:${hostPort}`,
+      proxyUrl: `${proxyScheme}://${name}.${config.name}.${tld}`,
       mode,
     });
   }
 
   debug("buildEndpointRegistry: %d endpoints registered", endpoints.size);
-  return { endpoints };
+  return { endpoints, config, planned, plans };
 }
 
-/** Hostname a container uses to reach a process running on the host. */
-export const HOST_GATEWAY = "host.docker.internal";
+/** The registry with a new plan for one service, for a restart. */
+export function withPlan(
+  registry: EndpointRegistry,
+  name: string,
+  plan: ServicePlan,
+): EndpointRegistry {
+  return { ...registry, plans: new Map(registry.plans).set(name, plan) };
+}
 
 /**
  * How a container reaches an endpoint: by service name on the compose network
@@ -63,7 +92,7 @@ export const HOST_GATEWAY = "host.docker.internal";
  * target is in dev mode, and so a process on the host.
  */
 export function containerFacingUrl(endpoint: ServiceEndpoint): string {
-  if (endpoint.mode === "dev") return `http://${HOST_GATEWAY}:${endpoint.hostPort}`;
+  if (endpoint.mode === "dev") return `${endpoint.scheme}://${HOST_GATEWAY}:${endpoint.hostPort}`;
   return endpoint.internalUrl;
 }
 
@@ -73,7 +102,7 @@ function containerFacingPort(endpoint: ServiceEndpoint): number {
 
 export function buildDiscoveryEnvVars(
   registry: EndpointRegistry,
-  consumerMode: "container" | "host",
+  consumerMode: Consumer,
 ): Record<string, string> {
   const env: Record<string, string> = {};
 
@@ -107,26 +136,104 @@ export function translatePluginEnvVars(
   return translated;
 }
 
+/** The variable for a service's output, such as `LO1_SERVICE_DB_ADMIN_URL` for `adminUrl`. */
+export function discoveryKey(service: string, output: string): string {
+  const name = output.replaceAll(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll(/[.-]/g, "_");
+  return `LO1_SERVICE_${toEnvKey(service)}_${name.toUpperCase()}`;
+}
+
+type ProblemHandler = NonNullable<VariableHandlers["onProblem"]>;
+
+/**
+ * Adds plugins' outputs for the services in `dependsOn` only, since they can hold passwords.
+ * Removes lo1's own URL for any service whose plugin sets one, since lo1's would be wrong.
+ */
+function addPluginOutputs(
+  env: Record<string, string>,
+  { dependsOn }: ServiceConfig,
+  registry: EndpointRegistry,
+  consumerMode: Consumer,
+  onProblem: ProblemHandler,
+): void {
+  for (const [name, { mode }] of Object.entries(registry.config.services)) {
+    const isPlanned = registry.plans.has(name) || findPlannedService(registry.planned, name);
+    if (mode === "skip" || !isPlanned) continue;
+    if (setsOwnUrl(registry, name, consumerMode)) delete env[discoveryKey(name, "url")];
+    if (!dependsOn.includes(name)) continue;
+    try {
+      for (const [output, value] of Object.entries(pluginOutputs(registry, name, consumerMode))) {
+        // A plugin can say that its `url` or `port` has no value, and then lo1's is wrong too.
+        if (value === undefined) delete env[discoveryKey(name, output)];
+        else env[discoveryKey(name, output)] = value;
+      }
+    } catch (err) {
+      onProblem(`the ${discoveryKey(name, "*")} variables from its plugin`, getMessage(err));
+    }
+  }
+}
+
+/**
+ * The variables that what lo1 runs on the host mustn't get from lo1's own environment, given
+ * what `buildServiceEnv` returned: those that the service or its plan sets but that have no
+ * value, and discovery variables from another lo1 that started this one.
+ */
+export function findLeftOut(
+  env: Record<string, string>,
+  service: ServiceConfig,
+  plannedEnv: Record<string, string> = {},
+): string[] {
+  const inherited = Object.keys(process.env).filter((key) => key.startsWith("LO1_SERVICE_"));
+  const names = new Set([...Object.keys({ ...plannedEnv, ...service.env }), ...inherited]);
+  return [...names].filter((name) => !Object.hasOwn(env, name));
+}
+
+export type ServiceEnvOptions = VariableHandlers & {
+  /** What a plugin's plan sets. The service's own `env` wins. */
+  plannedEnv?: Record<string, string>;
+  /** Applied to every value, but in the service's own `env` only to what's filled in. */
+  escape?: (value: string) => string;
+};
+
 export function buildServiceEnv(
   serviceName: string,
   serviceConfig: ServiceConfig,
   config: WorkspaceConfig,
   registry: EndpointRegistry,
   pluginEnvVars: Record<string, string>,
-  consumerMode: "container" | "host",
+  consumerMode: Consumer,
+  { plannedEnv = {}, escape = (value) => value, onProblem, onLeftOut }: ServiceEnvOptions = {},
 ): Record<string, string> {
   debug("buildServiceEnv: service=%s consumer=%s", serviceName, consumerMode);
+  const reportProblem: ProblemHandler =
+    onProblem ??
+    ((variable, reason) => {
+      throw new ServiceReferenceError(`${variable} of ${serviceName}: ${reason}`);
+    });
   const discoveryVars = buildDiscoveryEnvVars(registry, consumerMode);
+  addPluginOutputs(discoveryVars, serviceConfig, registry, consumerMode, reportProblem);
 
   const translatedPluginVars =
     consumerMode === "host"
       ? translatePluginEnvVars(pluginEnvVars, registry)
       : { ...pluginEnvVars };
 
+  // A variable that can't be filled in is left out, so a weaker one mustn't stand in for it.
+  const own = serviceConfig.env ?? {};
+  const weaker = { ...discoveryVars, ...translatedPluginVars };
+  const handlers = { onProblem: reportProblem, onLeftOut };
+  const planned = fillVariables(
+    without(plannedEnv, own),
+    (text, options) => fillReferences(registry, text, consumerMode, options),
+    handlers,
+  );
   return {
-    ...discoveryVars,
-    ...translatedPluginVars,
-    ...(serviceConfig.env ?? {}),
+    ...mapValues(without(weaker, { ...plannedEnv, ...own }), escape),
+    ...mapValues(planned, escape),
+    ...fillVariables(
+      own,
+      (text, options) => fillReferences(registry, text, consumerMode, { ...options, escape }),
+      handlers,
+    ),
     LO1_SERVICE_NAME: serviceName,
     LO1_WORKSPACE_NAME: config.name,
   };

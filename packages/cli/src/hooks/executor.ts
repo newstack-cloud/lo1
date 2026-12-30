@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { platform } from "node:os";
+import { inheritedEnv } from "../config/env";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 import { lockVariables } from "../orchestrator/lock";
@@ -53,6 +54,8 @@ export async function executeHook(
   options: {
     cwd: string;
     env: Record<string, string>;
+    /** Variables the hook mustn't get, even when lo1's own environment has them. */
+    omit?: string[];
     signal?: AbortSignal;
     onOutput?: (output: HookOutput) => void;
   },
@@ -65,11 +68,7 @@ export async function executeHook(
   if (signal?.aborted) throw describeInterrupt();
 
   const { cmd, args } = getShellArgs(command);
-  const mergedEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) mergedEnv[k] = v;
-  }
-  Object.assign(mergedEnv, options.env, lockVariables());
+  const mergedEnv = { ...inheritedEnv(options.omit), ...options.env, ...lockVariables() };
 
   const child = spawnFn(cmd, args, {
     cwd: options.cwd,

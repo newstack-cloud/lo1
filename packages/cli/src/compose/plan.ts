@@ -1,3 +1,4 @@
+import { mapValues } from "../records";
 import type { ContainerDef, ContainerPort, ContainerRun, Mount, ServicePlan } from "@lo1/sdk";
 
 /** Each planned service's plan, by service name. */
@@ -24,6 +25,58 @@ export function containerName(service: string, key: string): string {
 /** The Compose name of a planned volume. The dot keeps it apart from other services' volumes. */
 function volumeName(service: string, volume: string): string {
   return `${service}.${volume}`;
+}
+
+/** What a plan sets for the process or the main container, which the service's `env` beats. */
+export function plannedEnvOf({ run }: ServicePlan): Record<string, string> {
+  return (run.kind === "process" ? run.env : run.containers.main.environment) ?? {};
+}
+
+type TextChanges = {
+  /** For each part of a command or an entrypoint. */
+  text: (text: string) => string;
+  environment: (environment: Record<string, string>) => Record<string, string>;
+};
+
+/**
+ * Changes the texts in planned containers that can have references in them, except the main
+ * container's environment. `buildServiceEnv` fills that in, as the service's `env` can beat it.
+ */
+export function mapContainerTexts(run: ContainerRun, change: TextChanges): ContainerRun {
+  const containers = Object.entries(run.containers).map(([key, container]) => {
+    const { command, entrypoint, environment, ...others } = container;
+    const changed = {
+      ...others,
+      ...(command && { command: command.map((text) => change.text(text)) }),
+      ...(entrypoint && { entrypoint: entrypoint.map((text) => change.text(text)) }),
+      ...(environment && {
+        environment: key === "main" ? environment : change.environment(environment),
+      }),
+    };
+    return [key, changed];
+  });
+  return { ...run, containers: Object.fromEntries(containers) } as ContainerRun;
+}
+
+/** The texts in a plan's commands and entrypoints, which can have references in them. */
+export function commandTexts({ run }: ServicePlan): string[] {
+  if (run.kind === "process") return [run.command];
+  return Object.values(run.containers).flatMap(({ command = [], entrypoint = [] }) => [
+    ...command,
+    ...entrypoint,
+  ]);
+}
+
+/** The environment of each planned container besides the main one, by its key in the plan. */
+export function extraEnvironments({ run }: ServicePlan): Record<string, Record<string, string>> {
+  if (run.kind === "process") return {};
+  const { main: _main, ...others } = run.containers;
+  return mapValues(others, ({ environment = {} }) => environment);
+}
+
+/** What a plan sets for the service's process, if it is one. */
+export function processEnvOf(plan?: Pick<ServicePlan, "run">): Record<string, string> | undefined {
+  return plan?.run.kind === "process" ? plan.run.env : undefined;
 }
 
 /** Turns the containers a plugin planned for a service into Compose services and volumes. */
@@ -89,7 +142,7 @@ function renameKeys<T>(dependencies: Record<string, T>, service: string): Record
 }
 
 /** Compose expands `$` in the values of its files, and a plan's are literal. */
-function escapeDollars<T>(value: T): T {
+export function escapeDollars<T>(value: T): T {
   // As a string, the replacement "$$" would mean a single "$".
   if (typeof value === "string") return value.replaceAll("$", () => "$$") as T;
 

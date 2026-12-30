@@ -39,7 +39,7 @@ type ComposeFile = {
   volumes?: Record<string, unknown>;
 };
 
-type UpOptions = Pick<StartOptions, "signal"> & {
+type UpOptions = Pick<StartOptions, "signal" | "serviceFilter"> & {
   /** Check that ports are really free, instead of assuming they are. */
   checkPorts?: boolean;
   /**
@@ -89,6 +89,8 @@ export type TestWorkspace = {
   hookEnv: Record<string, Record<string, string>>;
   /** Set a service's to have its process, or an init task's main container, exit with that code. */
   exitCodes: Record<string, number>;
+  /** Add a container's name to have Compose fail to start it. */
+  failingContainers: Set<string>;
   /** Host processes that nothing has stopped, by service name. */
   runningProcesses: string[];
   up(options?: UpOptions): Promise<StartResult>;
@@ -111,6 +113,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
   const hookEnv: TestWorkspace["hookEnv"] = {};
   const exitCodes: TestWorkspace["exitCodes"] = {};
   const runningProcesses: string[] = [];
+  const failingContainers = new Set<string>();
 
   const remove = async () => {
     factories.delete(dir);
@@ -124,7 +127,15 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     throw err;
   }
 
-  const serviceDeps = fakeServiceDeps(journal, processes, hookEnv, runningProcesses, exitCodes);
+  const fakes = fakeServiceDeps(journal, processes, hookEnv, runningProcesses, exitCodes);
+  const serviceDeps: StartServiceDeps = {
+    ...fakes,
+    composeUp: async (composeOptions) => {
+      const failing = composeOptions.services?.find((name) => failingContainers.has(name));
+      if (failing) throw new Error(`Compose couldn't start ${failing}`);
+      await fakes.composeUp(composeOptions);
+    },
+  };
   const emit = (event: OrchestratorEvent) => void events.push(event);
   const restartContext = (started: StartResult): RestartContext => ({
     ...started,
@@ -147,6 +158,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
     processes,
     hookEnv,
     exitCodes,
+    failingContainers,
     runningProcesses,
     up: (upOptions = {}) =>
       startWorkspace(
@@ -154,6 +166,7 @@ export async function createWorkspace(options: WorkspaceOptions): Promise<TestWo
           configPath: join(dir, "lo1.yaml"),
           workspaceDir: dir,
           signal: upOptions.signal,
+          serviceFilter: upOptions.serviceFilter,
           onEvent: emit,
         },
         {

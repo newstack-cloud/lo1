@@ -99,19 +99,6 @@ describe("planServices", () => {
     await expect(planAll(planMain({}), makeConfig({ a: service, b: service }))).resolves.toBeDefined();
   });
 
-  it("should refuse references in any service's env, which it can't fill in yet", async () => {
-    const env = { URL: "${{ db.url }}" };
-    const config = makeConfig({
-      api: { type: "service", env },
-      old: { type: "service", mode: "skip", env },
-    });
-
-    const planning = planServices(config, new Map(), "/shop");
-
-    await expect(planning).rejects.toThrow("api: this version of lo1 can't fill in ${{ }}");
-    await expect(planning).rejects.not.toThrow("old");
-  });
-
   it("should accept a process", async () => {
     const plan: ServicePlan = { run: { kind: "process", command: "serve", env: { PORT: "80" } } };
 
@@ -153,20 +140,10 @@ describe("planServices", () => {
     expect(checked.plan.dependentEnv?.(from)).toEqual({ DB_USER: "shop" });
   });
 
-  const reference = "${{ cache.url }}";
-  it.each<[string, unknown, string]>([
-    ["a process's command", { run: { kind: "process", command: `serve ${reference}` } }, "fill in"],
-    [
-      "a process's env",
-      { run: { kind: "process", command: "serve", env: { URL: reference } } },
-      "fill in",
-    ],
-    ["a container's command", planMain({ command: [reference] }), "fill in"],
-    ["a container's entrypoint", planMain({ entrypoint: [reference] }), "fill in"],
-    ["a container's environment", planMain({ environment: { URL: reference } }), "fill in"],
-    ["dependentEnv", { ...planMain({}), dependentEnv: () => ({}) }, "dependentEnv"],
-  ])("should refuse what this version can't do yet: %s", async (_case, plan, message) => {
-    await expect(planAll(plan)).rejects.toThrow(message);
+  it("should refuse dependentEnv, which this version can't pass on yet", async () => {
+    await expect(planAll({ ...planMain({}), dependentEnv: () => ({}) })).rejects.toThrow(
+      "dependentEnv",
+    );
   });
 
   it.each<[string, unknown, string]>([

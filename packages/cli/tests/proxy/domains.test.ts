@@ -132,6 +132,10 @@ describe("serviceUrl", () => {
     const noProxy = { ...base, proxy: { enabled: false, port: 80, tld: "local" } };
     expect(serviceUrl(noProxy, "api")).toBe("http://localhost:3000");
     expect(serviceUrl(noProxy, "db")).toBe("http://localhost:15432");
+
+    const db = { ...base.services.db, scheme: "postgres" };
+    const withScheme = { ...noProxy, services: { ...base.services, db } };
+    expect(serviceUrl(withScheme, "db")).toBe("postgres://localhost:15432");
   });
 
   it("should have no URL for a service without a port", () => {

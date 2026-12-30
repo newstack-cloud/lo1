@@ -9,20 +9,24 @@ export type PublishedPort = {
 };
 
 /**
- * What a plugin's plan says about where its service runs and listens. It's saved in the
- * state file, so that later commands don't have to call the plugin again.
+ * What later commands need to know about a plugin's plan without calling the plugin. It's
+ * saved in the state file, so it can't hold outputs, which may have passwords in them.
  */
 export type PlannedService =
   | {
       kind: "process";
       /** The `port` in `lo1.yaml`, which the process listens on. */
       port?: number;
+      /** Whether the plugin sets its own `url`, so that lo1's isn't used even without a plan. */
+      setsUrl?: boolean;
     }
   | {
       kind: "containers";
       /** Every container's name in Compose, in order, whether or not it publishes a port. */
       containers: string[];
       ports: Record<string, PublishedPort>;
+      /** Whether the plugin sets its own `url`, so that lo1's isn't used even without a plan. */
+      setsUrl?: boolean;
     };
 
 /** The services that plugins planned, by name. */
@@ -33,6 +37,26 @@ export type PlannedServices = Record<string, PlannedService>;
  * `container` is the one to reach when the service runs in containers.
  */
 export type ServiceAddress = PublishedPort & { mode: "dev" | "container" };
+
+/**
+ * Where whatever connects to a service runs. A plugin's own code is on the host. A service's
+ * hooks get the same addresses as the service itself.
+ */
+export type Consumer = "host" | "container";
+
+export const CONSUMERS: Consumer[] = ["host", "container"];
+
+/** Hostname a container uses to reach a process running on the host. */
+export const HOST_GATEWAY = "host.docker.internal";
+
+/** How something on the host, or in another container, connects to a service. */
+export function reachAddress(
+  { container, port, hostPort, mode }: ServiceAddress,
+  consumer: Consumer,
+): { host: string; port: number } {
+  if (consumer === "host") return { host: "localhost", port: hostPort };
+  return mode === "dev" ? { host: HOST_GATEWAY, port: hostPort } : { host: container, port };
+}
 
 export function toPlannedServices(
   plans: ServicePlans,

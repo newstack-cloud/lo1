@@ -45,7 +45,11 @@ export type OrchestratorDeps = {
     context: PluginContext,
   ) => Promise<Map<string, Plugin>>;
   buildDag: (config: WorkspaceConfig) => DagResult;
-  buildEndpointRegistry: (config: WorkspaceConfig, planned: PlannedServices) => EndpointRegistry;
+  buildEndpointRegistry: (
+    config: WorkspaceConfig,
+    planned: PlannedServices,
+    plans: ServicePlans,
+  ) => EndpointRegistry;
   generateCompose: (config: WorkspaceConfig, plans: ServicePlans) => ComposeResult;
   writeComposeFile: (yaml: string, workspaceDir?: string) => Promise<string>;
   generateCaddyfile: (config: WorkspaceConfig, planned: PlannedServices) => CaddyfileResult;
@@ -77,6 +81,7 @@ export type OrchestratorDeps = {
     options: {
       cwd: string;
       env: Record<string, string>;
+      omit?: string[];
       signal?: AbortSignal;
       onOutput?: (output: HookOutput) => void;
     },
@@ -181,6 +186,8 @@ export type WorkspaceState = {
   pluginEnvVars?: Record<string, string>;
   /** The `lo1 up --mode` override, so a restart runs the service the same way. */
   modeOverride?: "dev" | "container";
+  /** The services that `lo1 up --services` left out, so that a restart does too. */
+  leftOut?: string[];
   /** False while `lo1 up` is still starting; true once every service is ready. */
   ready?: boolean;
   /** The infrastructure services lo1 started (the proxy and extraCompose). */

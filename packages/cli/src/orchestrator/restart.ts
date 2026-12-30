@@ -3,8 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { Plugin, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { replacePlannedContainers, writeComposeFile } from "../compose/generate";
 import { createLog } from "../debug";
+import { checkReferences, findLeftOutVariables } from "../discovery/check-references";
 import { findPlannedService, toPlannedServices, type PlannedServices } from "../discovery/ports";
-import type { EndpointRegistry } from "../discovery/registry";
+import { withPlan, type EndpointRegistry } from "../discovery/registry";
 import { Lo1Error } from "../errors";
 import { executeHook } from "../hooks/executor";
 import { createPluginLifecycle, type PluginLifecycle } from "../plugin/lifecycle";
@@ -83,7 +84,10 @@ export async function planRestart(
     planService(name, ctx.config, ctx.plugins, ctx.workspaceDir),
     ctx.signal,
   );
-  const before = findPlannedService(ctx.plannedServices, name);
+  const recorded = findPlannedService(ctx.plannedServices, name);
+  // Whether it sets its own URL can change, as only services that restart later see it.
+  const before = recorded && { ...recorded };
+  delete before?.setsUrl;
   const after = plan && toPlannedServices(new Map([[name, plan]]), ctx.config.services)[name];
   const change = describeChange(before, after);
   if (change) {
@@ -132,12 +136,15 @@ export async function restartService(
   const serviceConfig = ctx.config.services[name];
   debug("restartService: %s (init task: %s)", name, serviceConfig.initTask);
   const planned = plan ?? (await planRestart(name, ctx));
-  const composeYaml = planned && (await prepareComposeFile(name, planned, ctx));
+  const ownCtx = planned ? { ...ctx, registry: withPlan(ctx.registry, name, planned) } : ctx;
+  checkReferences(ownCtx.registry, [name]);
+  reportLeftOutVariables(name, ownCtx, planned !== undefined);
+  const composeYaml = planned && (await prepareComposeFile(name, planned, ownCtx));
 
   const replaceCurrent = async () => {
     // A finished init task has only its record left, but one still running is a process.
     const isRunning = current?.running && (!serviceConfig.initTask || current.type === "process");
-    if (isRunning) await runPreStop(name, current, ctx, planned);
+    if (isRunning) await runPreStop(name, current, ownCtx);
     // From here on the old instance goes, so this is the last point at which it can be kept.
     if (ctx.signal?.aborted) {
       throw new RestartError(`Restart interrupted. "${name}" hasn't been restarted.`);
@@ -161,18 +168,21 @@ export async function restartService(
       serviceName: name,
       serviceConfig,
       config: ctx.config,
-      registry: ctx.registry,
+      registry: ownCtx.registry,
       pluginEnvVars: ctx.pluginEnvVars,
       workspaceDir: resolve(ctx.workspaceDir),
       compose: ctx.compose,
       ...(planned && {
-        plugin: createLifecycle(name, planned, ctx),
+        plugin: createLifecycle(name, planned, ownCtx),
         beforeStarting: replaceCurrent,
       }),
       detached: ctx.detached,
       recreate: true,
       signal: ctx.signal,
       onStarted: async (started) => {
+        // Others get the new plan's outputs now that something runs with them. A built-in
+        // service's container keeps the environment that `lo1 up` wrote, even when it restarts.
+        if (planned) ctx.registry.plans.set(name, planned);
         await ctx.onStarted?.(started);
         hasStarted = true;
       },
@@ -189,17 +199,31 @@ export async function restartService(
   }
 }
 
+/** Says which variables a restarted service, or only its hooks, go without. */
+function reportLeftOutVariables(name: string, ctx: RestartContext, isPlanned: boolean): void {
+  const { mode, hooks } = ctx.config.services[name];
+  // A built-in service's container keeps the environment that `lo1 up` wrote. Its hooks don't.
+  const keepsEnvironment = !isPlanned && mode === "container";
+  if (keepsEnvironment && !hooks?.preStart && !hooks?.postStart) return;
+
+  const describe = keepsEnvironment ? () => `The hooks of ${name} run` : undefined;
+  for (const message of findLeftOutVariables(ctx.registry, [name], describe)) {
+    ctx.emit({ kind: "error", message });
+  }
+}
+
 /** Has a plugin prepare a running service again, without restarting it. */
 export async function prepareService(name: string, ctx: RestartContext): Promise<void> {
   const plan = await planRestart(name, ctx);
-  if (plan) await createLifecycle(name, plan, ctx).prepare();
+  if (!plan) return;
+  const registry = withPlan(ctx.registry, name, plan);
+  await createLifecycle(name, plan, { ...ctx, registry }).prepare();
 }
 
 async function runPreStop(
   name: string,
   current: ServiceHandle,
   ctx: RestartContext,
-  plan?: ServicePlan,
 ): Promise<void> {
   ctx.emit({ kind: "service", service: name, status: "stopping" });
   await runServicePreStop({
@@ -208,8 +232,6 @@ async function runPreStop(
     workspaceDir: ctx.workspaceDir,
     registry: ctx.registry,
     pluginEnvVars: ctx.pluginEnvVars,
-    // Only the lo1 that started it has the old instance's own.
-    plannedEnv: current.plannedEnv ?? (plan?.run.kind === "process" ? plan.run.env : undefined),
     executeHook: ctx.deps.executeHook,
     emit: ctx.emit,
     signal: ctx.signal,

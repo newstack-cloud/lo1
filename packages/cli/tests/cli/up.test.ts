@@ -329,6 +329,8 @@ describe("startWatching", () => {
     isRunning?: boolean;
     /** The run that the state file belongs to when the watcher asks. */
     runId?: string;
+    /** The services that lo1 up --services left out. */
+    leftOut?: string[];
   };
 
   /** Watches `db`, a plugin's process, until lo1 has dealt with every signal. */
@@ -339,6 +341,7 @@ describe("startWatching", () => {
     changes,
     isRunning = true,
     runId = "this-run",
+    leftOut,
   }: WatchedRun) {
     const dir = await mkdtemp(join(tmpdir(), "lo1-watch-"));
     const signalled = Promise.withResolvers<void>();
@@ -364,12 +367,13 @@ describe("startWatching", () => {
     } as unknown as Parameters<typeof startWatching>[0];
     try {
       const db = { type: "box", path: ".", plugin: { size: 2 }, ...changes };
-      const lo1Yaml = { version: "1", name: "shop", services: { db } };
+      const cache = { type: "service", path: ".", port: 6379, command: "serve" };
+      const lo1Yaml = { version: "1", name: "shop", services: { db, cache } };
       await writeFile(join(dir, "lo1.yaml"), JSON.stringify(lo1Yaml));
       const { compose, plannedServices } = started;
       const state = { ...compose, runId, workspaceName: "shop", workspaceDir: dir, plannedServices };
       const services = { web: { runner: "process" as const, pid: 99_999_999 } };
-      if (isRunning) await writeState({ ...state, services }, dir);
+      if (isRunning) await writeState({ ...state, services, leftOut }, dir);
 
       const events: OrchestratorEvent[] = [];
       const watcher = startWatching(started, {
@@ -398,6 +402,21 @@ describe("startWatching", () => {
 
     expect(settings).toEqual({ size: 2 });
     expect(events).toEqual([{ kind: "phase", phase: "Preparing db: seed changed" }]);
+  });
+
+  it.each([
+    ["a service that runs", undefined, "http://localhost:6379"],
+    ["one that --services left out", ["cache"], undefined],
+  ])("should resolve a reference to %s", async (_case, leftOut, expected) => {
+    const resolved: unknown[] = [];
+
+    await watchOnce({
+      action: "prepare",
+      plugin: { prepare: async ({ resolve }) => void resolved.push(resolve("${{ cache.url }}")) },
+      leftOut,
+    });
+
+    expect(resolved).toEqual([expected]);
   });
 
   it("should leave services alone once lo1 down has run in another terminal", async () => {

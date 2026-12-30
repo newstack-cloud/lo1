@@ -7,6 +7,7 @@ import {
   restartService,
   type RestartContext,
 } from "../../src/orchestrator/restart";
+import { buildEndpointRegistry } from "../../src/discovery/registry";
 import { watchPluginServices } from "../../src/orchestrator/watch";
 import type { ServiceHandle, StartServiceOptions } from "../../src/orchestrator/service";
 import type { OrchestratorEvent } from "../../src/orchestrator/types";
@@ -63,7 +64,7 @@ function makeContext({ deps, ...overrides }: ContextOverrides = {}) {
   const ctx: RestartContext = {
     config,
     workspaceDir: "/ws",
-    registry: { endpoints: new Map() },
+    registry: buildEndpointRegistry(config),
     plugins: new Map(),
     plannedServices: { orders: { kind: "process" } },
     pluginEnvVars: { QUEUE_URL: "x" },

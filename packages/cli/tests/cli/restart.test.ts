@@ -248,7 +248,7 @@ describe("restartServices", () => {
 
     async function writeWorkspace(
       services: Record<string, object>,
-      state: Pick<WorkspaceState, "services" | "plannedServices">,
+      state: Pick<WorkspaceState, "services" | "plannedServices" | "leftOut">,
     ) {
       const plugins = { box: "./box.mjs" };
       const lo1Yaml = { version: "1", name: "shop", proxy: { enabled: false }, plugins, services };
@@ -382,6 +382,191 @@ describe("restartServices", () => {
       ).rejects.toThrow("so its new instance has been stopped");
 
       expect(isTreeAlive(started!.pid!)).toBe(false);
+    });
+
+    describe("and services that refer to them", () => {
+      const planned = { search: { kind: "process" as const, port: 7700 } };
+      const writes = (file: string) =>
+        `node -e "fs.writeFileSync('${file}', process.env.KEY)"`;
+      const task = (file: string) => ({
+        type: "service",
+        path: ".",
+        command: writes(file),
+        initTask: true,
+        env: { KEY: "${{ search.key }}" },
+      });
+      const outputsPlugin = `
+        export default () => ({
+          api: 1,
+          plan: ({ config }) => ({
+            run: { kind: "process", command: "sleep 30" },
+            outputs: () => {
+              if (!config.key) throw new Error("no key");
+              return { key: config.key };
+            },
+          }),
+        });`;
+      const search = (key?: string) => ({ type: "box", path: ".", port: 7700, plugin: { key } });
+
+      beforeEach(() => writeFile(join(dir, "box.mjs"), outputsPlugin));
+
+      it("should ask the plugin again for its outputs", async () => {
+        await writeWorkspace(
+          { search: search("k"), index: task("out") },
+          { services: {}, plannedServices: planned },
+        );
+
+        await restart("index");
+
+        expect(await readFile(join(dir, "out"), "utf-8")).toBe("k");
+      });
+
+      it.each([
+        ["index", "search"],
+        ["search", "index"],
+      ])("should work when %s restarts and then %s", async (...names) => {
+        await writeWorkspace(
+          { search: search("k"), index: task("out") },
+          { services: {}, plannedServices: planned },
+        );
+
+        await restart(...names);
+
+        expect(await readFile(join(dir, "out"), "utf-8")).toBe("k");
+      });
+
+      it("should find a reference that only the plugin's own code makes", async () => {
+        await writeFile(
+          join(dir, "box.mjs"),
+          `export default () => ({
+            api: 1,
+            plan: ({ config }) => ({
+              run: {
+                kind: "process",
+                command: config.of
+                  ? \`node -e "fs.writeFileSync('out', process.env.KEY)"\`
+                  : "sleep 30",
+                env: config.of ? { KEY: "\${{ " + config.of + ".key }}" } : {},
+              },
+              outputs: () => ({ key: "k" }),
+            }),
+          });`,
+        );
+        const index = { type: "box", path: ".", initTask: true, plugin: { of: "search" } };
+        await writeWorkspace(
+          { search: search("k"), index },
+          { services: {}, plannedServices: { ...planned, index: { kind: "process" } } },
+        );
+
+        await restart("index");
+
+        expect(await readFile(join(dir, "out"), "utf-8")).toBe("k");
+      });
+
+      it("should say why a plugin that is needed couldn't be asked", async () => {
+        await writeFile(join(dir, "box.mjs"), `throw new Error("no such file");`);
+        await writeWorkspace(
+          { search: search("k"), index: task("out") },
+          { services: {}, plannedServices: planned },
+        );
+
+        await expect(restart("index")).rejects.toThrow(/"search".*no such file/s);
+      });
+
+      it("should refuse a reference to a plugin's service added since `lo1 up`", async () => {
+        await writeWorkspace({ search: search("k"), index: task("out") }, { services: {} });
+
+        await expect(restart("index")).rejects.toThrow('hasn\'t started "search"');
+
+        expect(await readdir(dir)).not.toContain("out");
+      });
+
+      describe("when lo1 up --services left one out", () => {
+        const cache = { type: "service", path: ".", port: 6379, command: "serve" };
+        const index = {
+          ...task("out"),
+          command: `node -e "fs.writeFileSync('out', String(process.env.CACHE))"`,
+          env: { CACHE: "${{ cache.port }}" },
+        };
+
+        // An object has a `constructor` of its own accord, so it needs care in the state file.
+        it.each(["cache", "constructor"])("should also leave out what refers to %s", async (name) => {
+          const env = { CACHE: `\${{ ${name}.port }}` };
+          await writeWorkspace(
+            { [name]: cache, index: { ...index, env } },
+            { services: {}, leftOut: [name] },
+          );
+
+          await restart("index");
+
+          expect(await readFile(join(dir, "out"), "utf-8")).toBe("undefined");
+        });
+
+        it("should refuse a reference to one that lo1.yaml no longer has", async () => {
+          await writeWorkspace({ index }, { services: {}, leftOut: ["cache"] });
+
+          await expect(restart("index")).rejects.toThrow('no service called "cache"');
+        });
+
+        it("should use one that has been started since", async () => {
+          await writeWorkspace(
+            { cache, index },
+            { services: { cache: { runner: "process", pid: 99_999_999 } }, leftOut: ["cache"] },
+          );
+
+          await restart("index");
+
+          expect(await readFile(join(dir, "out"), "utf-8")).toBe("6379");
+        });
+
+        it("should start that one itself when asked", async () => {
+          await writeWorkspace(
+            { cache, index: { ...index, env: { CACHE: "own" } } },
+            { services: {}, leftOut: ["index"] },
+          );
+
+          await restart("index");
+
+          expect(await readFile(join(dir, "out"), "utf-8")).toBe("own");
+        });
+      });
+
+      it("should not mind two other services whose names clash", async () => {
+        const other = { type: "service", path: ".", port: 4000, command: "serve" };
+        const index = { ...task("out"), env: { KEY: "k" } };
+        await writeWorkspace(
+          { index, "my-db": other, my_db: { ...other, port: 4001 } },
+          { services: {} },
+        );
+
+        await restart("index");
+
+        expect(await readFile(join(dir, "out"), "utf-8")).toBe("k");
+      });
+
+      it("should not mind a plugin that fails for a service nothing needs", async () => {
+        const index = { ...task("out"), env: { KEY: "k" } };
+        await writeWorkspace(
+          { search: search(), index },
+          { services: {}, plannedServices: planned },
+        );
+
+        await restart("index");
+
+        expect(await readFile(join(dir, "out"), "utf-8")).toBe("k");
+      });
+
+      it("should restart nothing when one of them can't be worked out", async () => {
+        const bad = { ...task("bad"), env: { KEY: "${{ search.nope }}" } };
+        await writeWorkspace(
+          { search: search("k"), index: task("out"), bad },
+          { services: {}, plannedServices: planned },
+        );
+
+        await expect(restart("index", "bad")).rejects.toThrow("search.nope");
+
+        expect(await readdir(dir)).not.toContain("out");
+      });
     });
 
     it("should restart nothing when one of the services can't be", async () => {

@@ -219,6 +219,21 @@ describe("startProcess", () => {
     expect(opts.env["PATH"]).toBeDefined();
   });
 
+  it("should leave out a variable in omit that lo1's own environment has", () => {
+    const spawnFn = makeSpawnFn(0);
+    const options = { serviceName: "web", command: "echo", cwd: "/app", env: {} };
+    process.env.LO1_TEST_OMITTED = "from the shell";
+    try {
+      startProcess({ ...options, omit: ["LO1_TEST_OMITTED"] }, spawnFn);
+    } finally {
+      delete process.env.LO1_TEST_OMITTED;
+    }
+
+    const [, , { env }] = (spawnFn as ReturnType<typeof mock>).mock.calls[0];
+    expect(env.PATH).toBeDefined();
+    expect(env).not.toHaveProperty("LO1_TEST_OMITTED");
+  });
+
   describe("with a log file (detached)", () => {
     it("should spawn in its own process group with output going to the file", async () => {
       const dir = await mkdtemp(join(tmpdir(), "lo1-proc-"));
