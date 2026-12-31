@@ -15,21 +15,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/orchestrator/load.ts": {
-    "max-depth": {
-      "count": 1
-    }
-  },
-  "packages/cli/src/orchestrator/restart.ts": {
-    "max-lines-per-function": {
-      "count": 1
-    }
-  },
-  "packages/cli/src/orchestrator/watch.ts": {
-    "max-lines-per-function": {
-      "count": 1
-    }
-  },
   "packages/cli/src/proxy/domains.ts": {
     "complexity": {
       "count": 1

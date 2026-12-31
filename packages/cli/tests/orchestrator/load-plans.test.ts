@@ -15,13 +15,13 @@ describe("loadPlans", () => {
   const planNames = ["one", "two", "three"];
 
   /** Loads the plans of three services of one plugin, which counts how often it's loaded. */
-  async function load(plan: string, timeoutMs: number) {
+  async function load(plan: string, timeoutMs: number, settingsSchema = "undefined") {
     await writeFile(
       join(dir, "box.mjs"),
       `import { appendFileSync } from "node:fs";
       export default () => {
         appendFileSync(${JSON.stringify(join(dir, "loads"))}, "x");
-        return { api: 1, plan: ${plan} };
+        return { api: 1, plan: ${plan}, config: ${settingsSchema} };
       };`,
     );
     const service: ServiceConfig = {
@@ -52,6 +52,16 @@ describe("loadPlans", () => {
 
     expect([...planFailures.keys()]).toEqual(planNames);
     expect(loads).toBe(1);
+  });
+
+  it("should give back each service with the settings its plugin has filled in", async () => {
+    const schema = `{ "~standard": { validate: () => ({ value: { size: 1 } }) } }`;
+    const plan = `() => ({ run: { kind: "process", command: "run" } })`;
+
+    const { config, plans } = await load(plan, 5000, schema);
+
+    expect([...plans.keys()]).toEqual(planNames);
+    expect(config.services.one.plugin).toEqual({ size: 1 });
   });
 
   it("should give a plugin that never finishes one time limit for all its services", async () => {

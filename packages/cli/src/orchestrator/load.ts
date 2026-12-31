@@ -220,6 +220,16 @@ export async function loadPlans(
     const plan = await planService(name, resolved, own, workspaceDir);
     return { service: resolved.services[name], plan };
   };
+  /** Keeps a service's plan and the settings it was planned with, or why there isn't one. */
+  const recordPlan = async (name: string, planning: ReturnType<typeof planOne>) => {
+    try {
+      const { service, plan } = await planning;
+      services[name] = service;
+      if (plan) plans.set(name, plan);
+    } catch (err) {
+      planFailures.set(name, getMessage(err));
+    }
+  };
   // Each plugin has one time limit for all its services, so that several can't add up.
   const planType = async ([type, names]: [string, string[]]) => {
     const deadline = Date.now() + timeoutMs;
@@ -230,15 +240,7 @@ export async function loadPlans(
         ? plugins
         : await beforeDeadline(loadPluginTypes(new Set([type]), config, workspaceDir, emit));
       for (const [loadedType, plugin] of own) plugins.set(loadedType, plugin);
-      for (const name of names) {
-        try {
-          const { service, plan } = await beforeDeadline(planOne(name, own));
-          services[name] = service;
-          if (plan) plans.set(name, plan);
-        } catch (err) {
-          planFailures.set(name, getMessage(err));
-        }
-      }
+      for (const name of names) await recordPlan(name, beforeDeadline(planOne(name, own)));
     } catch (err) {
       for (const name of names) planFailures.set(name, getMessage(err));
     }
