@@ -30,20 +30,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/orchestrator/start.ts": {
-    "complexity": {
-      "count": 1
-    },
-    "max-depth": {
-      "count": 1
-    },
-    "max-lines-per-function": {
-      "count": 1
-    },
-    "max-params": {
-      "count": 1
-    }
-  },
   "packages/cli/src/orchestrator/watch.ts": {
     "max-lines-per-function": {
       "count": 1

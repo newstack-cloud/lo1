@@ -290,6 +290,51 @@ describe("startWorkspace", () => {
     expect(releaseLogs).toHaveBeenCalledTimes(2);
   });
 
+  it("should stop following the infrastructure's logs when the logs handle is killed", async () => {
+    const kill = mock(() => {});
+
+    const result = await startWorkspace({}, makeDeps({ composeLogs: () => ({ kill }) }));
+    expect(kill).not.toHaveBeenCalled();
+    result.logsHandle.kill();
+
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("should stop following the infrastructure's logs when it never becomes ready", async () => {
+    const kill = mock(() => {});
+    const composeWait = () => Promise.reject(new Error("postgres is unhealthy"));
+    const deps = makeDeps({ composeLogs: () => ({ kill }), composeWait });
+
+    await expect(startWorkspace({}, deps)).rejects.toThrow("postgres is unhealthy");
+
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("should show what Compose prints while starting the infrastructure, by stream", async () => {
+    const composeUp: OrchestratorDeps["composeUp"] = async ({ onOutput }) => {
+      onOutput?.({ stream: "stdout", text: "pulling postgres\n" });
+      onOutput?.({ stream: "stderr", text: "slow network\n" });
+    };
+    const events: OrchestratorEvent[] = [];
+
+    await startWorkspace({ onEvent: (event) => events.push(event) }, makeDeps({ composeUp }));
+
+    const lines = events.flatMap((event) => (event.kind === "output" ? [event.line] : []));
+    expect(lines).toMatchObject([
+      { service: "infrastructure", stream: "stdout", text: "pulling postgres" },
+      { service: "infrastructure", stream: "stderr", text: "slow network" },
+    ]);
+  });
+
+  it("should start services detached, and save the mode override, when asked to", async () => {
+    const deps = makeDeps();
+
+    await startWorkspace({ detached: true, modeOverride: "dev" }, deps);
+
+    expect(deps.startService).toHaveBeenCalledWith(expect.objectContaining({ detached: true }));
+    expect(await deps.readState(".")).toMatchObject({ modeOverride: "dev" });
+  });
+
   it("should pass initTaskServices as waitForExit from extraCompose config", async () => {
     const config = makeConfig({
       extraCompose: {
@@ -539,6 +584,19 @@ describe("startWorkspace", () => {
 
   it("should skip TLS trust when TLS is not enabled", async () => {
     const deps = makeDeps();
+
+    await startWorkspace({}, deps);
+
+    expect(deps.trustCaddyCa).not.toHaveBeenCalled();
+  });
+
+  it("should skip TLS trust when the proxy issues no certificates itself", async () => {
+    const tls = { port: 443, enabled: true, mode: "internal" as const };
+    const config = makeConfig({ proxy: { tld: "local", port: 80, enabled: true, tls } });
+    const deps = makeDeps({
+      loadConfig: async () => config,
+      generateCaddyfile: () => ({ content: "", domains: [], internalDomains: [] }),
+    });
 
     await startWorkspace({}, deps);
 
