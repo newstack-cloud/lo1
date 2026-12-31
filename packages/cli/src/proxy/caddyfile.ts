@@ -25,7 +25,11 @@ type RouteEntry = {
   type: "reverse_proxy" | "path_prefix";
   pathPrefix?: string;
   upstream: string;
+  /** Whether the service itself expects TLS, whether or not the proxy serves its domain over it. */
+  upstreamTls: boolean;
 };
+
+const TLS_SCHEMES = new Set(["https", "wss"]);
 
 /** A group of routes reached through one hostname within a site block. */
 type HostGroup = {
@@ -88,15 +92,18 @@ function buildRouteMap(
     if (!address || !canProxy(address)) continue;
 
     const host = address.mode === "container" ? address.container : HOST_GATEWAY;
-    const upstream = `${host}:${address.port}`;
+    const target = {
+      upstream: `${host}:${address.port}`,
+      upstreamTls: TLS_SCHEMES.has(address.scheme.toLowerCase()),
+    };
 
-    addRoute(routeMap, `${name}.${baseDomain}`, { type: "reverse_proxy", upstream });
+    addRoute(routeMap, `${name}.${baseDomain}`, { type: "reverse_proxy", ...target });
 
     if (service.proxy?.pathPrefix) {
       addRoute(routeMap, baseDomain, {
         type: "path_prefix",
         pathPrefix: service.proxy.pathPrefix,
-        upstream,
+        ...target,
       });
     }
 
@@ -105,7 +112,7 @@ function buildRouteMap(
         ? service.proxy.domain
         : [service.proxy.domain];
       for (const domain of domains) {
-        addRoute(routeMap, domain, { type: "reverse_proxy", upstream });
+        addRoute(routeMap, domain, { type: "reverse_proxy", ...target });
       }
     }
   }
@@ -187,10 +194,23 @@ function renderHostGroup(group: HostGroup): string[] {
 }
 
 function renderRoute(route: RouteEntry): string[] {
-  if (route.type === "reverse_proxy") {
-    return [`  reverse_proxy ${route.upstream}`];
-  }
-  return [`  handle ${route.pathPrefix}/* {`, `    reverse_proxy ${route.upstream}`, "  }"];
+  const proxy = renderReverseProxy(route).map((line) => `  ${line}`);
+  if (route.type === "reverse_proxy") return proxy;
+  return [`  handle ${route.pathPrefix}/* {`, ...proxy.map((line) => `  ${line}`), "  }"];
+}
+
+function renderReverseProxy({ upstream, upstreamTls }: RouteEntry): string[] {
+  if (!upstreamTls) return [`reverse_proxy ${upstream}`];
+  return [
+    `reverse_proxy https://${upstream} {`,
+    // Over TLS, Caddy would send the upstream's address instead of what the browser asked for.
+    "  header_up Host {hostport}",
+    "  transport http {",
+    // A local service's certificate is usually self-signed.
+    "    tls_insecure_skip_verify",
+    "  }",
+    "}",
+  ];
 }
 
 export async function writeCaddyfile(content: string, workspaceDir = "."): Promise<string> {
