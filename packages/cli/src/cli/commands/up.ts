@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, type OptionValues } from "commander";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { platform } from "node:os";
@@ -191,31 +191,44 @@ type WatchingOptions = {
 } & Pick<WorkspaceLockOptions, "onStopRequest" | "onLost">;
 
 /**
+ * Reads a service's config again before a watcher restarts it, then keeps the state file up to
+ * date with its new process, or without one that has ended, so that `lo1 down` stops the right one.
+ */
+function createRestartCallbacks(
+  { plugins, plannedServices, registry }: StartResult,
+  { workspaceDir, runId, signal }: WatchingOptions,
+) {
+  const records = new Map<string, ServiceRecord>();
+  return {
+    reload: async (name: string) => {
+      // `lo1 down` or `lo1 up` in another terminal may have stopped everything since.
+      const state = await requireRunningWorkspace(workspaceDir, runId);
+      records.set(name, createServiceRecord(workspaceDir, name, state));
+      const latest = await loadRestartConfig([name], workspaceDir, state);
+      const config = await untilInterrupted(
+        resolvePluginSettings(latest, plugins, workspaceDir, [name]),
+        signal,
+      );
+      return { config, registry: buildEndpointRegistry(config, plannedServices, registry.plans) };
+    },
+    onReplaced: async (handle: ServiceHandle) => {
+      const name = handle.serviceName;
+      if (!(await records.get(name)?.save(handle))) throw describeLostRun(name);
+    },
+    onFinished: async (name: string) => records.get(name)?.forgetEnded(),
+  };
+}
+
+/**
  * Follows plugins' watch() in a foreground `lo1 up`. The workspace is already up
  * when this runs, so if a watcher fails to start, that's reported and the
  * workspace keeps running without any watching.
  */
 export function startWatching(
-  result: Awaited<ReturnType<typeof startWorkspace>>,
-  { workspaceDir, runId, signal, onEvent, onStopRequest, onLost }: WatchingOptions,
+  result: StartResult,
+  options: WatchingOptions,
 ): WatchHandle | undefined {
-  const records = new Map<string, ServiceRecord>();
-  const reload = async (name: string) => {
-    // `lo1 down` or `lo1 up` in another terminal may have stopped everything since.
-    const state = await requireRunningWorkspace(workspaceDir, runId);
-    records.set(name, createServiceRecord(workspaceDir, name, state));
-    const latest = await loadRestartConfig([name], workspaceDir, state);
-    const config = await untilInterrupted(
-      resolvePluginSettings(latest, result.plugins, workspaceDir, [name]),
-      signal,
-    );
-    const { plans } = result.registry;
-    return { config, registry: buildEndpointRegistry(config, result.plannedServices, plans) };
-  };
-  const onReplaced = async (handle: ServiceHandle) => {
-    const name = handle.serviceName;
-    if (!(await records.get(name)?.save(handle))) throw describeLostRun(name);
-  };
+  const { workspaceDir, signal, onEvent, onStopRequest, onLost } = options;
   try {
     return watchPluginServices(
       result.handles,
@@ -232,7 +245,7 @@ export function startWatching(
         deps: defaultRestartDeps,
       },
       {
-        reload,
+        ...createRestartCallbacks(result, options),
         runExclusive: (fn) =>
           withWorkspaceLock(workspaceDir, fn, {
             purpose: "restart",
@@ -240,8 +253,6 @@ export function startWatching(
             onStopRequest,
             onLost,
           }),
-        onReplaced,
-        onFinished: async (name) => records.get(name)?.forgetEnded(),
         recordedHandle: (name) => recordedHandle(workspaceDir, name),
       },
     );
@@ -266,19 +277,191 @@ export function refuseWhileStarting(waitForOthers: WhileHeld): WhileHeld {
   };
 }
 
-type RunInForegroundOptions = WatchingOptions & { runId: string; controller: AbortController };
-
 /** Watches a workspace that's ready until Ctrl+C, or until another command stops or replaces it. */
 async function runUntilStopped(
   result: StartResult,
-  { controller, ...options }: RunInForegroundOptions,
+  { options: { workspaceDir }, runId, controller, output, onStopRequest, onLost }: UpRun,
 ): Promise<void> {
-  const watcher = startWatching(result, options);
-  const following = followRun(options.workspaceDir, options.runId, () => controller.abort());
+  const { signal } = controller;
+  const { onEvent } = output;
+  const watching = { workspaceDir, runId, signal, onEvent, onStopRequest, onLost };
+  const watcher = startWatching(result, watching);
+  const following = followRun(workspaceDir, runId, () => controller.abort());
   await waitForShutdownSignal(controller);
   following.stop();
   // Let a restart under way finish, so teardown sees its new process.
   await watcher?.stop();
+}
+
+type UpOptions = {
+  workspaceDir: string;
+  json: boolean;
+  detached: boolean;
+  skipTeardown: boolean;
+  clean: boolean;
+  serviceFilter?: string[];
+  modeOverride?: "dev" | "container";
+};
+
+function readUpOptions(options: OptionValues): UpOptions {
+  return {
+    workspaceDir: process.cwd(),
+    json: options.json === true,
+    detached: options.detach === true,
+    skipTeardown: options.skipTeardown === true,
+    clean: options.clean === true,
+    serviceFilter: options.services
+      ? (options.services as string).split(",").map((name) => name.trim())
+      : undefined,
+    modeOverride: options.mode as UpOptions["modeOverride"],
+  };
+}
+
+/** Prints events, and writes the output of services and hooks to their logs. */
+function createEventOutput({ workspaceDir, json }: UpOptions) {
+  const formatEvent = createEventFormatter();
+  let isServiceOutputHidden = false;
+
+  return {
+    onEvent: (event: OrchestratorEvent) => {
+      if (event.kind === "output") {
+        void appendLog(workspaceDir, event.line.service, event.line.text).catch(() => {});
+        if (isServiceOutputHidden || event.line.service.endsWith("-proxy")) return;
+      } else if (event.kind === "hook") {
+        void appendLog(workspaceDir, "hooks", event.output.text).catch(() => {});
+      }
+
+      const msg = formatEvent(event);
+      // With --json, stdout carries only the final JSON line; progress goes to stderr.
+      if (msg) (json ? process.stderr : process.stdout).write(msg.trimEnd() + "\n");
+    },
+    /** For once the workspace is ready. It still goes to .lo1/logs/, which `lo1 logs` follows. */
+    hideServiceOutput: () => {
+      isServiceOutputHidden = true;
+    },
+  };
+}
+
+/** How far a `lo1 up` has got. Each step updates it, since clearing up after a failure needs it. */
+type UpProgress = {
+  /** Whether the new config was loaded. Until then, any recorded run is the previous one. */
+  loaded: boolean;
+  saved?: WorkspaceState;
+  ready: ServiceHandle[];
+  /** Set from taking the lock until releasing it. `lost` says if another command took it. */
+  lock?: WorkspaceLock;
+  /** Set once the whole workspace is ready. */
+  result?: StartResult;
+};
+
+type UpRun = {
+  options: UpOptions;
+  runId: string;
+  /** Aborted to shut down, such as on Ctrl+C. */
+  controller: AbortController;
+  /** Aborted when another command takes the lock because this one didn't react in time. */
+  lost: AbortController;
+  output: ReturnType<typeof createEventOutput>;
+  progress: UpProgress;
+} & Required<Pick<WorkspaceLockOptions, "onStopRequest" | "onLost">>;
+
+function createUpRun(options: UpOptions, controller: AbortController): UpRun {
+  const output = createEventOutput(options);
+  const lost = new AbortController();
+  return {
+    options,
+    runId: randomUUID(),
+    controller,
+    lost,
+    output,
+    progress: { loaded: false, ready: [] },
+    onStopRequest: () => {
+      if (!controller.signal.aborted) {
+        output.onEvent({ kind: "phase", phase: "lo1 down has asked this lo1 up to stop" });
+      }
+      controller.abort();
+    },
+    onLost: () => {
+      lost.abort();
+      controller.abort();
+    },
+  };
+}
+
+/** Starts the workspace, holding its lock until it's ready. */
+async function startWithLock(run: UpRun): Promise<StartResult> {
+  const { options, runId, progress, onStopRequest, onLost } = run;
+  const { workspaceDir, serviceFilter, modeOverride, detached } = options;
+  const { signal } = run.controller;
+  const { onEvent } = run.output;
+
+  // Before the lock, so that running this in the wrong folder doesn't create `.lo1` there.
+  await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml"));
+  progress.lock = await acquireWorkspaceLock(workspaceDir, {
+    purpose: "up",
+    signal,
+    whileHeld: refuseWhileStarting(
+      waitForHolder({ onWaiting: (phase) => onEvent({ kind: "phase", phase }) }),
+    ),
+    onStopRequest,
+    onLost,
+  });
+
+  const result = await startWorkspace({
+    workspaceDir,
+    runId,
+    serviceFilter,
+    modeOverride,
+    detached,
+    signal,
+    onEvent,
+    beforeChanges: (services) => acquireSudo(services, signal),
+    onLoaded: () => {
+      progress.loaded = true;
+    },
+    onStateSaved: (state) => {
+      progress.saved = state;
+    },
+    onServiceReady: (handle) => progress.ready.push(handle),
+  });
+  progress.result = result;
+  await progress.lock.release();
+  progress.lock = undefined;
+  return result;
+}
+
+function printReady(result: StartResult, { workspaceDir, json, detached }: UpOptions): void {
+  process.stdout.write(
+    json
+      ? JSON.stringify(buildReadyJson(result, workspaceDir, detached)) + "\n"
+      : formatReadySummary(result, workspaceDir, detached),
+  );
+}
+
+/** Lets go of a workspace that's ready, so that lo1 can exit and leave it running. */
+function detach({ logsHandle, handles }: StartResult): void {
+  logsHandle.kill();
+  for (const handle of handles) handle.detach?.();
+}
+
+/** Tears down what the run started, however far it got, and releases the lock. */
+async function clearUp({ options, runId, lost, output, progress }: UpRun): Promise<void> {
+  const { workspaceDir, skipTeardown, clean } = options;
+  const { loaded, saved, ready, lock, result } = progress;
+  await teardown({
+    workspaceDir,
+    runId,
+    loaded,
+    saved,
+    handles: result?.handles ?? ready,
+    logsHandle: result?.logsHandle,
+    lock: lost.signal.aborted ? undefined : lock,
+    lost,
+    skipTeardown,
+    clean,
+    onEvent: output.onEvent,
+  });
+  await lock?.release();
 }
 
 export const upCommand = new Command("up")
@@ -288,136 +471,28 @@ export const upCommand = new Command("up")
   .option("-d, --detach", "Start in the background and exit")
   .option("--skip-teardown", "Leave containers running on exit (useful for debugging)")
   .option("--clean", "Remove volumes and orphan containers on teardown")
-  .action(async function (this: Command, options) {
-    const json = this.optsWithGlobals().json === true;
-    const detached = options.detach === true;
-    const skipTeardown = options.skipTeardown === true;
-    const clean = options.clean === true;
+  .action(async function (this: Command) {
     const controller = new AbortController();
-
     shutDownOnSignals(controller);
 
-    const serviceFilter = options.services
-      ? (options.services as string).split(",").map((s: string) => s.trim())
-      : undefined;
+    const options = readUpOptions(this.optsWithGlobals());
+    const run = createUpRun(options, controller);
+    reportStrayFailures(run.output.onEvent);
 
-    const modeOverride = options.mode as "dev" | "container" | undefined;
-    const workspaceDir = process.cwd();
-
-    const formatEvent = createEventFormatter();
-    // After startup completes, suppress service output from stdout.
-    // Logs still go to .lo1/logs/ — use `lo1 logs` to tail.
-    let logOnly = false;
-    const onEvent = (event: OrchestratorEvent) => {
-      if (event.kind === "output") {
-        void appendLog(workspaceDir, event.line.service, event.line.text).catch(() => {});
-        if (logOnly || event.line.service.endsWith("-proxy")) return;
-      } else if (event.kind === "hook") {
-        void appendLog(workspaceDir, "hooks", event.output.text).catch(() => {});
-      }
-
-      const msg = formatEvent(event);
-      // With --json, stdout carries only the final JSON line; progress goes to stderr.
-      if (msg) (json ? process.stderr : process.stdout).write(msg.trimEnd() + "\n");
-    };
-
-    reportStrayFailures(onEvent);
-
-    const runId = randomUUID();
-    const lost = new AbortController();
-    const whenStopped = {
-      onStopRequest: () => {
-        if (!controller.signal.aborted) {
-          onEvent({ kind: "phase", phase: "lo1 down has asked this lo1 up to stop" });
-        }
-        controller.abort();
-      },
-      onLost: () => {
-        lost.abort();
-        controller.abort();
-      },
-    };
-
-    let result: Awaited<ReturnType<typeof startWorkspace>> | undefined;
     let startupError: unknown;
-    let loaded = false;
-    let saved: WorkspaceState | undefined;
-    let lock: WorkspaceLock | undefined;
-    const ready: ServiceHandle[] = [];
     try {
-      // Before the lock, so that running this in the wrong folder doesn't create `.lo1` there.
-      await loadWorkspaceConfig(join(workspaceDir, "lo1.yaml"));
-      lock = await acquireWorkspaceLock(workspaceDir, {
-        purpose: "up",
-        signal: controller.signal,
-        whileHeld: refuseWhileStarting(
-          waitForHolder({ onWaiting: (phase) => onEvent({ kind: "phase", phase }) }),
-        ),
-        ...whenStopped,
-      });
+      const result = await startWithLock(run);
+      run.output.hideServiceOutput();
+      printReady(result, options);
+      if (options.detached) return detach(result);
 
-      result = await startWorkspace({
-        workspaceDir,
-        runId,
-        serviceFilter,
-        modeOverride,
-        detached,
-        signal: controller.signal,
-        onEvent,
-        beforeChanges: (services) => acquireSudo(services, controller.signal),
-        onLoaded: () => {
-          loaded = true;
-        },
-        onStateSaved: (state) => {
-          saved = state;
-        },
-        onServiceReady: (handle) => ready.push(handle),
-      });
-      await lock.release();
-      lock = undefined;
-
-      logOnly = true;
-      if (json) {
-        process.stdout.write(JSON.stringify(buildReadyJson(result, workspaceDir, detached)) + "\n");
-      } else {
-        process.stdout.write(formatReadySummary(result, workspaceDir, detached));
-      }
-
-      if (detached) {
-        result.logsHandle.kill();
-        for (const handle of result.handles) handle.detach?.();
-        return;
-      }
-
-      await runUntilStopped(result, {
-        workspaceDir,
-        runId,
-        controller,
-        signal: controller.signal,
-        onEvent,
-        ...whenStopped,
-      });
+      await runUntilStopped(result, run);
     } catch (err) {
-      if (!controller.signal.aborted) {
-        startupError = err;
-      }
+      if (!controller.signal.aborted) startupError = err;
     }
 
-    await teardown({
-      workspaceDir,
-      runId,
-      loaded,
-      saved,
-      handles: result?.handles ?? ready,
-      logsHandle: result?.logsHandle,
-      lock: lost.signal.aborted ? undefined : lock,
-      lost,
-      skipTeardown,
-      clean,
-      onEvent,
-    });
-    await lock?.release();
+    await clearUp(run);
 
     if (startupError) throw startupError;
-    if (!result) process.exitCode = EXIT_INTERRUPTED;
+    if (!run.progress.result) process.exitCode = EXIT_INTERRUPTED;
   });
