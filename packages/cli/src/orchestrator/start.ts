@@ -19,13 +19,7 @@ import {
 import type { ServicePlans } from "../compose/plan";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
-import {
-  checkComposeYaml,
-  composeUp,
-  composeWait,
-  composeLogs,
-  type ComposeLogLine,
-} from "../runner/compose";
+import { checkComposeYaml, composeUp, composeWait, composeLogs } from "../runner/compose";
 import { loadPlugins } from "../plugin/loader";
 import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
@@ -123,140 +117,153 @@ type GeneratedFiles = {
   caddyResult: CaddyfileResult;
 };
 
+/** What the steps of a start share. */
+type StartContext = {
+  options: StartOptions;
+  workspaceDir: string;
+  deps: OrchestratorDeps;
+  emit: (event: OrchestratorEvent) => void;
+};
+
 export async function startWorkspace(
   options: StartOptions,
   overrides: Partial<OrchestratorDeps> = {},
 ): Promise<StartResult> {
-  debug("startWorkspace: dir=%s", options.workspaceDir ?? ".");
+  const { signal, workspaceDir = "." } = options;
+  debug("startWorkspace: dir=%s", workspaceDir);
   const deps = { ...createDefaultDeps(), ...overrides };
   const emit = options.onEvent ?? (() => {});
-  const workspaceDir = options.workspaceDir ?? ".";
+  const ctx: StartContext = { options, workspaceDir, deps, emit };
   const timer = createPhaseTimer();
 
-  // Before the previous run is stopped, so that a mistake found here leaves it running.
-  // Nothing has changed yet, so on Ctrl+C there's no need to wait for a plugin that's planning.
-  const loaded = await raceAbort(loadWorkspace(deps, options, workspaceDir, emit), options.signal);
-  if (loaded === "aborted") throw new OrchestratorError("Startup aborted");
-  const { config, dag, registry, plugins, plans, plannedServices, leftOut } = loaded;
-  checkAborted(options.signal);
-  await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
-  checkAborted(options.signal);
-  options.onLoaded?.();
-
+  const loaded = await loadBeforeChanges(ctx, timer);
+  const { config, plugins, registry, plannedServices } = loaded;
   const runId = options.runId ?? randomUUID();
-  await cleanupStaleWorkspace(deps, workspaceDir, runId, emit);
-  await deps.initLogDir(workspaceDir);
-
-  // Checked once the previous run has stopped, since it may hold the same ports.
-  const conflicts = await deps.findPortConflicts(config, plannedServices);
-  if (conflicts.length > 0) throw new PortConflictError(conflicts);
-
-  const generated = await generateFiles(deps, loaded, workspaceDir, emit);
-  const { composeResult, infraInitTasks, caddyResult } = generated;
-
-  checkAborted(options.signal);
+  await prepareForRun(ctx, loaded, runId);
+  const generated = await generateFiles(ctx, loaded);
+  checkAborted(signal);
 
   // Write state early so teardown can find the compose project on failure.
-  const baseState = {
-    runId,
-    workspaceName: config.name,
-    projectName: composeResult.projectName,
-    fileArgs: composeResult.fileArgs,
-    workspaceDir,
-    services: {} as Record<string, ServiceState>,
-    ...(options.modeOverride && { modeOverride: options.modeOverride }),
-    ...(leftOut.length > 0 && { leftOut }),
-    infraServices: composeResult.infraServices,
-    infraInitTasks,
-    ...(Object.keys(plannedServices).length > 0 && { plannedServices }),
-  };
+  const baseState = createBaseState(ctx, loaded, generated, runId);
   await deps.writeState({ ...baseState, ready: false }, workspaceDir);
   const saveServices = createStateSaver(deps, baseState);
   options.onStateSaved?.(baseState);
 
-  debug("startWorkspace: starting compose phases");
-  const infraLogs = await startInfrastructure(
-    deps,
-    composeResult,
-    infraInitTasks,
-    workspaceDir,
-    options,
-    emit,
-  );
-
-  if (config.proxy?.tls?.enabled && caddyResult.internalDomains.length > 0) {
-    debug("startWorkspace: trusting Caddy CA for %d domain(s)", caddyResult.internalDomains.length);
-    emit({ kind: "phase", phase: "Trusting Caddy CA" });
-    const trust = await deps.trustCaddyCa(`${composeResult.projectName}-proxy`, workspaceDir);
-    if (trust?.warning) emit({ kind: "error", message: trust.warning });
-  }
+  const { projectName, fileArgs } = generated.composeResult;
+  const compose: ComposeContext = { projectName, fileArgs, cwd: workspaceDir };
+  const infraLogs = await startInfrastructure(ctx, compose, generated);
+  await trustProxyCertificates(ctx, config, generated);
   timer.mark("infrastructure", infraLogs !== undefined);
+  checkAborted(signal);
 
-  checkAborted(options.signal);
-
-  const hookCtx = {
-    config,
-    workspaceDir,
-    signal: options.signal,
-    deps,
-    emit,
-  };
-
+  const hookCtx = { config, workspaceDir, signal, deps, emit };
   await runWorkspaceHook({ hookName: "postInfrastructure", ...hookCtx });
-
   timer.mark("setup", Boolean(config.hooks?.postInfrastructure));
 
-  debug("startWorkspace: starting services");
   emit({ kind: "phase", phase: "Starting services" });
-  const composeContext: ComposeContext = {
-    projectName: composeResult.projectName,
-    fileArgs: composeResult.fileArgs,
-    cwd: workspaceDir,
-  };
-  const handles = await startServicesInLayers({
-    layers: dag.layers,
-    config,
-    plugins,
-    plans,
-    registry,
-    workspaceDir,
-    compose: composeContext,
-    processes: createProcessRecord((services) => saveServices(services, { ready: false })),
-    onServiceReady: options.onServiceReady,
-    detached: options.detached === true,
-    signal: options.signal,
-    deps,
-    emit,
-  });
-
+  const handles = await startServicesInLayers(
+    createLayerContext(ctx, loaded, compose, saveServices),
+  );
   await saveServices(buildServiceState(handles), { ready: true });
   await runWorkspaceHook({ hookName: "postSetup", ...hookCtx });
   timer.mark("services", true);
 
   emit({ kind: "phase", phase: "Ready" });
-  const composeOptions = {
+  return {
+    handles,
+    composeOptions: { ...compose },
+    config,
+    logsHandle: createLogsHandle(infraLogs, handles),
+    plugins,
+    registry,
+    plannedServices,
+    compose,
+    timings: timer.result(),
+  };
+}
+
+/**
+ * Loads and checks the workspace, and lets the caller stop here. This comes before the previous
+ * run is stopped, so that a mistake found here leaves it running.
+ */
+async function loadBeforeChanges(
+  { options, workspaceDir, deps, emit }: StartContext,
+  timer: PhaseTimer,
+): Promise<LoadedWorkspace> {
+  const { signal } = options;
+  // Nothing has changed yet, so on Ctrl+C there's no need to wait for a plugin that's planning.
+  const loaded = await raceAbort(loadWorkspace(deps, options, workspaceDir, emit), signal);
+  if (loaded === "aborted") throw new OrchestratorError("Startup aborted");
+  checkAborted(signal);
+  const { config, plannedServices } = loaded;
+  await timer.exclude(async () => options.beforeChanges?.({ config, plannedServices }));
+  checkAborted(signal);
+  options.onLoaded?.();
+  return loaded;
+}
+
+/** Stops any previous run, clears its logs, and checks that the ports are free. */
+async function prepareForRun(
+  ctx: StartContext,
+  { config, plannedServices }: LoadedWorkspace,
+  runId: string,
+): Promise<void> {
+  const { workspaceDir, deps } = ctx;
+  await cleanupStaleWorkspace(ctx, runId);
+  await deps.initLogDir(workspaceDir);
+
+  // Checked once the previous run has stopped, since it may hold the same ports.
+  const conflicts = await deps.findPortConflicts(config, plannedServices);
+  if (conflicts.length > 0) throw new PortConflictError(conflicts);
+}
+
+/** What the state file has from the start. Only `services` changes during the run. */
+function createBaseState(
+  { options: { modeOverride }, workspaceDir }: StartContext,
+  { config, leftOut, plannedServices }: LoadedWorkspace,
+  { composeResult, infraInitTasks }: GeneratedFiles,
+  runId: string,
+): WorkspaceState {
+  return {
+    runId,
+    workspaceName: config.name,
     projectName: composeResult.projectName,
     fileArgs: composeResult.fileArgs,
-    cwd: workspaceDir,
+    workspaceDir,
+    services: {},
+    ...(modeOverride && { modeOverride }),
+    ...(leftOut.length > 0 && { leftOut }),
+    infraServices: composeResult.infraServices,
+    infraInitTasks,
+    ...(Object.keys(plannedServices).length > 0 && { plannedServices }),
   };
-  const logsHandle = {
+}
+
+/** Has the user's machine trust the certificates that the proxy issues for local domains. */
+async function trustProxyCertificates(
+  { workspaceDir, deps, emit }: StartContext,
+  config: WorkspaceConfig,
+  { composeResult, caddyResult: { internalDomains } }: GeneratedFiles,
+): Promise<void> {
+  if (!config.proxy?.tls?.enabled || internalDomains.length === 0) return;
+
+  debug("trustProxyCertificates: trusting Caddy CA for %d domain(s)", internalDomains.length);
+  emit({ kind: "phase", phase: "Trusting Caddy CA" });
+  const trust = await deps.trustCaddyCa(`${composeResult.projectName}-proxy`, workspaceDir);
+  if (trust?.warning) emit({ kind: "error", message: trust.warning });
+}
+
+/** Its `kill` stops following the logs of the infrastructure and of every service. */
+function createLogsHandle(infraLogs: { kill: () => void } | undefined, handles: ServiceHandle[]) {
+  return {
     kill: () => {
       infraLogs?.kill();
       for (const handle of handles) handle.releaseLogs?.();
     },
   };
-  return {
-    handles,
-    composeOptions,
-    config,
-    logsHandle,
-    plugins,
-    registry,
-    plannedServices,
-    compose: composeContext,
-    timings: timer.result(),
-  };
 }
+
+type PhaseTimer = ReturnType<typeof createPhaseTimer>;
 
 /** Measures consecutive startup phases; `mark` closes the phase that just ran. */
 function createPhaseTimer() {
@@ -282,10 +289,8 @@ function createPhaseTimer() {
 }
 
 async function cleanupStaleWorkspace(
-  deps: OrchestratorDeps,
-  workspaceDir: string,
+  { workspaceDir, deps, emit }: StartContext,
   runId: string,
-  emit: (event: OrchestratorEvent) => void,
 ): Promise<void> {
   const existingState = await deps.readState(workspaceDir);
   if (!existingState) return;
@@ -315,10 +320,8 @@ async function cleanupStaleWorkspace(
 
 /** Writes the proxy, compose and hosts files for the new run. */
 async function generateFiles(
-  deps: OrchestratorDeps,
+  { workspaceDir, deps, emit }: StartContext,
   { config, extraServices, registry, plannedServices, composeResult }: LoadedWorkspace,
-  workspaceDir: string,
-  emit: (event: OrchestratorEvent) => void,
 ): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
@@ -337,59 +340,41 @@ async function generateFiles(
   return { composeResult, infraInitTasks, caddyResult };
 }
 
+/** Handles what Compose prints while it starts the infrastructure, showing whole lines. */
+function createInfraOutput(emit: StartContext["emit"]) {
+  const emitLine = (stream: "stdout" | "stderr") => (text: string) =>
+    emit({
+      kind: "output",
+      line: { service: "infrastructure", stream, text, timestamp: new Date() },
+    });
+  const buffers = {
+    stdout: createLineBuffer(emitLine("stdout")),
+    stderr: createLineBuffer(emitLine("stderr")),
+  };
+  return ({ stream, text }: { stream: "stdout" | "stderr"; text: string }) => buffers[stream](text);
+}
+
 /**
  * Starts the infrastructure layer: the proxy and the extraCompose services. lo1
  * services that run through compose are started later, in their dependency layer.
  */
 async function startInfrastructure(
-  deps: OrchestratorDeps,
-  composeResult: GeneratedFiles["composeResult"],
-  infraInitTasks: string[],
-  workspaceDir: string,
-  options: StartOptions,
-  emit: (event: OrchestratorEvent) => void,
+  { options: { signal }, deps, emit }: StartContext,
+  compose: ComposeContext,
+  { composeResult: { infraServices: services }, infraInitTasks }: GeneratedFiles,
 ): Promise<{ kill: () => void } | undefined> {
-  const emitInfraLine = (stream: "stdout" | "stderr") => (text: string) =>
-    emit({
-      kind: "output",
-      line: { service: "infrastructure", stream, text, timestamp: new Date() },
-    });
-
-  const stdoutBuffer = createLineBuffer(emitInfraLine("stdout"));
-  const stderrBuffer = createLineBuffer(emitInfraLine("stderr"));
-
-  const composeOptions = {
-    projectName: composeResult.projectName,
-    fileArgs: composeResult.fileArgs,
-    cwd: workspaceDir,
-    signal: options.signal,
-    onOutput: (chunk: { stream: "stdout" | "stderr"; text: string }) => {
-      (chunk.stream === "stdout" ? stdoutBuffer : stderrBuffer)(chunk.text);
-    },
-  };
-
-  const emitLogLine = (line: ComposeLogLine) =>
-    emit({
-      kind: "output",
-      line: { service: line.service, stream: line.stream, text: line.text, timestamp: new Date() },
-    });
-
-  const infraServices = composeResult.infraServices;
-  if (infraServices.length === 0) return undefined;
+  debug("startInfrastructure: %d services", services.length);
+  if (services.length === 0) return undefined;
 
   emit({ kind: "phase", phase: "Starting infrastructure" });
-  await deps.composeUp({ ...composeOptions, services: infraServices });
-  const logsHandle = deps.composeLogs({ ...composeOptions, services: infraServices }, emitLogLine);
+  const composeOptions = { ...compose, services, signal, onOutput: createInfraOutput(emit) };
+  await deps.composeUp(composeOptions);
+  const logsHandle = deps.composeLogs(composeOptions, ({ service, stream, text }) =>
+    emit({ kind: "output", line: { service, stream, text, timestamp: new Date() } }),
+  );
 
   try {
-    await deps.composeWait({
-      projectName: composeResult.projectName,
-      fileArgs: composeResult.fileArgs,
-      services: infraServices,
-      cwd: workspaceDir,
-      signal: options.signal,
-      waitForExit: infraInitTasks,
-    });
+    await deps.composeWait({ ...compose, services, signal, waitForExit: infraInitTasks });
   } catch (err) {
     logsHandle.kill();
     throw err;
@@ -535,12 +520,65 @@ function reportEarlyFailure(
   });
 }
 
+function createLayerContext(
+  { options, workspaceDir, deps, emit }: StartContext,
+  { config, dag, plugins, plans, registry }: LoadedWorkspace,
+  compose: ComposeContext,
+  saveServices: ReturnType<typeof createStateSaver>,
+): LayerStartContext {
+  return {
+    layers: dag.layers,
+    config,
+    plugins,
+    plans,
+    registry,
+    workspaceDir,
+    compose,
+    processes: createProcessRecord((services) => saveServices(services, { ready: false })),
+    onServiceReady: options.onServiceReady,
+    detached: options.detached === true,
+    signal: options.signal,
+    deps,
+    emit,
+  };
+}
+
+/**
+ * Starts a layer's services together, and waits for all of them even if one fails. Returns those
+ * that started, for the caller to clean up, and the failures in the order they happened.
+ */
+async function startLayer(
+  layer: string[],
+  ctx: LayerStartContext,
+): Promise<{ started: ServiceHandle[]; failures: unknown[] }> {
+  const names = layer.filter((name) => ctx.config.services[name].mode !== "skip");
+  const starting = new Set(names);
+  const failures: unknown[] = [];
+  const results = await Promise.allSettled(
+    names.map(async (name) => {
+      try {
+        const handle = await startLayerService(name, ctx);
+        starting.delete(name);
+        return handle;
+      } catch (err) {
+        starting.delete(name);
+        failures.push(err);
+        reportEarlyFailure(name, err, starting, ctx);
+        throw err;
+      }
+    }),
+  );
+  const started = results.flatMap((result) =>
+    result.status === "fulfilled" ? [result.value] : [],
+  );
+  return { started, failures };
+}
+
 async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHandle[]> {
   const allHandles: ServiceHandle[] = [];
 
   try {
-    for (let i = 0; i < ctx.layers.length; i++) {
-      const layer = ctx.layers[i];
+    for (const [i, layer] of ctx.layers.entries()) {
       debug(
         "startServicesInLayers: layer %d/%d, %d services",
         i + 1,
@@ -549,30 +587,13 @@ async function startServicesInLayers(ctx: LayerStartContext): Promise<ServiceHan
       );
       checkAborted(ctx.signal);
 
-      const names = layer.filter((name) => ctx.config.services[name].mode !== "skip");
-      const starting = new Set(names);
-      const failures: unknown[] = [];
-      const layerPromises = names.map(async (name) => {
-        try {
-          const handle = await startLayerService(name, ctx);
-          starting.delete(name);
-          return handle;
-        } catch (err) {
-          starting.delete(name);
-          failures.push(err);
-          reportEarlyFailure(name, err, starting, ctx);
-          throw err;
-        }
-      });
-
-      const results = await Promise.allSettled(layerPromises);
-      for (const result of results) {
-        if (result.status !== "fulfilled") continue;
-        allHandles.push(result.value);
-        ctx.onServiceReady?.(result.value);
+      const { started, failures } = await startLayer(layer, ctx);
+      for (const handle of started) {
+        allHandles.push(handle);
+        ctx.onServiceReady?.(handle);
       }
 
-      // The last, as a failure is reported early unless nothing else is starting.
+      // `startLayer` has already reported the others.
       if (failures.length > 0) throw failures.at(-1);
     }
   } catch (err) {
