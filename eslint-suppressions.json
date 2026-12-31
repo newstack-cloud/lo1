@@ -7,11 +7,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/cli/commands/up.ts": {
-    "max-lines-per-function": {
-      "count": 2
-    }
-  },
   "packages/cli/src/dag/index.ts": {
     "max-depth": {
       "count": 1
