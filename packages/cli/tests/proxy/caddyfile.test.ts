@@ -52,6 +52,38 @@ describe("generateCaddyfile", () => {
     expect(result.content).toContain("reverse_proxy api:3000");
   });
 
+  it("should connect over TLS to a service that serves it itself, and keep its domain as the host", () => {
+    const proxy = { pathPrefix: "/api", domain: "api.dev" };
+    const config = makeConfig({ api: { mode: "dev", port: 8443, scheme: "https", proxy } });
+
+    const { content } = generateCaddyfile(config);
+
+    const route = [
+      "reverse_proxy https://host.docker.internal:8443 {",
+      "  header_up Host {hostport}",
+      "  transport http {",
+      "    tls_insecure_skip_verify",
+      "  }",
+      "}",
+    ];
+    const indent = (spaces: string) => route.map((line) => spaces + line).join("\n");
+    expect(content).toContain(`api.my-app.local {\n${indent("  ")}\n}`);
+    expect(content).toContain(`api.dev {\n${indent("  ")}\n}`);
+    expect(content).toContain(`  handle /api/* {\n${indent("    ")}\n  }`);
+  });
+
+  it.each([
+    ["wss", true],
+    ["HTTPS", true],
+    ["ws", false],
+    [undefined, false],
+  ])("should connect over TLS to a service whose scheme is %p: %p", (scheme, isTls) => {
+    const { content } = generateCaddyfile(makeConfig({ api: { mode: "dev", port: 3000, scheme } }));
+
+    expect(content.includes("reverse_proxy https://")).toBe(isTls);
+    expect(content.includes("tls_insecure_skip_verify")).toBe(isTls);
+  });
+
   it("should generate path-prefix routes grouped under base domain", () => {
     const config = makeConfig({
       api: { mode: "dev", port: 3000, proxy: { pathPrefix: "/api" } },
