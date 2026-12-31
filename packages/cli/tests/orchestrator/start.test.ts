@@ -63,6 +63,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
       appServices: [],
     })),
     writeComposeFile: mock(() => Promise.resolve(".lo1/docker-compose.yml")),
+    writeProxyDockerfile: mock(() => Promise.resolve(".lo1/Dockerfile.proxy")),
     generateCaddyfile: mock(() => ({
       content: "caddy config",
       domains: ["api.my-platform.local"],
