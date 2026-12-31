@@ -33,12 +33,14 @@ describe("serviceAddress", () => {
       port: 9999,
       hostPort: 9999,
       mode: "dev",
+      scheme: "http",
     });
     expect(serviceAddress("db", { ...service, mode: "container" }, {})).toEqual({
       container: "db",
       port: 9999,
       hostPort: 8888,
       mode: "container",
+      scheme: "http",
     });
   });
 
@@ -48,6 +50,7 @@ describe("serviceAddress", () => {
       port: 5432,
       hostPort: 15432,
       mode: "container",
+      scheme: "http",
     });
     expect(addressOf(planWith({ main: { port: 5432 } }))?.hostPort).toBe(5432);
   });
@@ -71,6 +74,7 @@ describe("serviceAddress", () => {
       port: 9999,
       hostPort: 9999,
       mode: "dev",
+      scheme: "http",
     });
   });
 
@@ -88,6 +92,7 @@ describe("serviceAddress", () => {
     expect(serviceAddress("constructor", service, {})).toMatchObject({
       hostPort: 9999,
       mode: "dev",
+      scheme: "http",
     });
   });
 });

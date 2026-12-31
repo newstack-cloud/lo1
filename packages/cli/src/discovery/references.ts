@@ -2,14 +2,14 @@ import type { Viewpoint, WorkspaceConfig } from "@lo1/sdk";
 import type { ServicePlans } from "../compose/plan";
 import { Lo1Error } from "../errors";
 import { getMessage } from "../plugin/import";
-import { serviceUrl } from "../proxy/domains";
+import { findProxyUrl } from "../proxy/domains";
 import {
   findPlannedService,
   reachAddress,
   serviceAddress,
   type Consumer,
   type PlannedServices,
-  type ServiceAddress,
+  type PortAddress,
 } from "./ports";
 
 /** What working out references needs to know about the workspace. */
@@ -189,20 +189,13 @@ function standardOutputs(
   if (!address) return {};
 
   const { host, port } = reachAddress(address, consumer);
-  const proxyUrl = findProxyUrl({ config, planned }, name);
+  const proxyUrl = findProxyUrl(config, name, planned);
   return {
-    url: `${service.scheme ?? "http"}://${host}:${port}`,
+    url: `${address.scheme}://${host}:${port}`,
     host,
     port: String(port),
     ...(proxyUrl && { proxyUrl }),
   };
-}
-
-function findProxyUrl(
-  { config, planned }: Pick<ReferenceSource, "config" | "planned">,
-  name: string,
-): string | undefined {
-  return config.proxy?.enabled === false ? undefined : serviceUrl(config, name, planned);
 }
 
 /**
@@ -302,7 +295,7 @@ function createViewpoint(
   path: string[],
 ): Viewpoint {
   const { config, planned } = source;
-  const proxyUrl = findProxyUrl(source, name);
+  const proxyUrl = findProxyUrl(config, name, planned);
   return {
     address: (key = "main") => {
       const address =
@@ -321,7 +314,7 @@ function findContainerPort(
   planned: PlannedServices,
   name: string,
   key: string,
-): ServiceAddress | undefined {
+): PortAddress | undefined {
   const plan = findPlannedService(planned, name);
   if (plan?.kind !== "containers" || !Object.hasOwn(plan.ports, key)) return undefined;
   return { ...plan.ports[key], mode: "container" };

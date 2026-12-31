@@ -45,7 +45,7 @@ Open https://web.shop.local to see the products, read from Postgres through the 
 
 - [`lo1.yaml`](./lo1.yaml) lists the services. `migrate` and `seed` are init tasks: they run once, in order, and must exit 0 before anything that depends on them starts.
 - [`infra.compose.yaml`](./infra.compose.yaml) is an ordinary Docker Compose file for Postgres. lo1 waits for its health check before running the migration.
-- The web app finds the API through `LO1_SERVICE_API_PROXY_URL`, which lo1 sets for every service, and the API only accepts browser requests from the web app's URL, `LO1_SERVICE_WEB_PROXY_URL`. See [`web/src/config.js`](./web/src/config.js) and [`api/src/config.js`](./api/src/config.js).
+- The web app finds the API through `LO1_SERVICE_API_PROXY_URL`, which lo1 sets for every service that the proxy can serve, and the API only accepts browser requests from the web app's URL, `LO1_SERVICE_WEB_PROXY_URL`. See [`web/src/config.js`](./web/src/config.js) and [`api/src/config.js`](./api/src/config.js).
 
 ## How the code is organised
 

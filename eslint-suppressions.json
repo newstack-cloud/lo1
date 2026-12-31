@@ -15,11 +15,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/proxy/domains.ts": {
-    "complexity": {
-      "count": 1
-    }
-  },
   "packages/cli/src/runner/compose.ts": {
     "complexity": {
       "count": 1

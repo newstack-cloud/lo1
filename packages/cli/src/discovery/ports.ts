@@ -33,10 +33,21 @@ export type PlannedService =
 export type PlannedServices = Record<string, PlannedService>;
 
 /**
- * Where a service listens. `mode` is `dev` for a host process, whatever `lo1.yaml` says.
+ * Where a port of a service listens. `mode` is `dev` for a host process, whatever `lo1.yaml` says.
  * `container` is the one to reach when the service runs in containers.
  */
-export type ServiceAddress = PublishedPort & { mode: "dev" | "container" };
+export type PortAddress = PublishedPort & { mode: "dev" | "container" };
+
+/** Where a service's main port is, and what its URL starts with. */
+export type ServiceAddress = PortAddress & { scheme: string };
+
+/** Those that Caddy can pass on. A WebSocket starts as an HTTP request. */
+const PROXIED_SCHEMES = new Set(["http", "https", "ws", "wss"]);
+
+/** Whether the proxy could serve a service, if it's on. It can't serve a database or a cache. */
+export function canProxy({ scheme }: ServiceAddress): boolean {
+  return PROXIED_SCHEMES.has(scheme.toLowerCase());
+}
 
 /**
  * Where whatever connects to a service runs. A plugin's own code is on the host. A service's
@@ -51,7 +62,7 @@ export const HOST_GATEWAY = "host.docker.internal";
 
 /** How something on the host, or in another container, connects to a service. */
 export function reachAddress(
-  { container, port, hostPort, mode }: ServiceAddress,
+  { container, port, hostPort, mode }: PortAddress,
   consumer: Consumer,
 ): { host: string; port: number } {
   if (consumer === "host") return { host: "localhost", port: hostPort };
@@ -114,8 +125,9 @@ export function serviceAddress(
   if (mode === "skip") return undefined;
 
   const plan = findPlannedService(planned, name);
+  const scheme = service.scheme ?? "http";
   if (plan?.kind === "containers") {
-    return Object.hasOwn(plan.ports, "main") ? { ...plan.ports.main, mode } : undefined;
+    return Object.hasOwn(plan.ports, "main") ? { ...plan.ports.main, mode, scheme } : undefined;
   }
 
   // A running process keeps the port it was planned with, whatever `lo1.yaml` has since.
@@ -123,5 +135,5 @@ export function serviceAddress(
   if (!port) return undefined;
   // A process listens on `port` directly; only a container's port is remapped.
   const hostPort = mode === "container" ? (service.hostPort ?? port) : port;
-  return { container: name, port, hostPort, mode };
+  return { container: name, port, hostPort, mode, scheme };
 }

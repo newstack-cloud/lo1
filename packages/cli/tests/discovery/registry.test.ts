@@ -54,7 +54,7 @@ describe("buildEndpointRegistry", () => {
     expect(usersEndpoint.externalUrl).toBe("http://localhost:8080");
   });
 
-  it("should use a service's scheme in its urls", () => {
+  it("should use a service's scheme in its urls, and give no proxy URL if it isn't HTTP", () => {
     const cache: ServiceConfig = {
       type: "service",
       path: ".",
@@ -73,7 +73,7 @@ describe("buildEndpointRegistry", () => {
     expect(fromHost.LO1_SERVICE_CACHE_URL).toBe("redis://localhost:6379");
     expect(fromContainer.LO1_SERVICE_CACHE_URL).toBe("redis://cache:6379");
     // The proxy only serves HTTP.
-    expect(fromHost.LO1_SERVICE_CACHE_PROXY_URL).toStartWith("http://");
+    expect(fromHost).not.toHaveProperty("LO1_SERVICE_CACHE_PROXY_URL");
   });
 
   it("should exclude portless services", () => {

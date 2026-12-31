@@ -126,6 +126,18 @@ describe("references between services", () => {
     });
   });
 
+  it("should not warn that names clash over a proxy URL that a service doesn't have", async () => {
+    const cache = { type: "service", path: ".", command: "serve", port: 6379, scheme: "redis" };
+    workspace = await createWorkspace({
+      proxy: { enabled: true },
+      services: { cache, "cache-proxy": { ...cache, port: 6380 } },
+    });
+
+    await workspace.up();
+
+    expect(hasEvent(workspace.events, "stands for both")).toBe(false);
+  });
+
   it("should give a plugin the address of any port in its plan", async () => {
     workspace = await createWorkspace({
       plugin: {
