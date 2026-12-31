@@ -53,7 +53,7 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
   return {
     startProcess: mock(({ serviceName }) => fakeProcess(serviceName)),
     executeHook: mock((_name, _cmd, _opts) => Promise.resolve({ exitCode: 0, hookName: _name })),
-    buildServiceEnv: mock((_name, _svc, _config, _reg, _mode) => ({ PORT: "3000" })),
+    buildServiceEnv: mock((_name, _svc, _reg, _mode) => ({ PORT: "3000" })),
     waitForReady: mock(() => Promise.resolve()),
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
@@ -350,7 +350,7 @@ describe("startService", () => {
 
     await startService(options, deps);
 
-    const [name, , , , mode] = (deps.buildServiceEnv as ReturnType<typeof mock>).mock.calls[0];
+    const [name, , , mode] = (deps.buildServiceEnv as ReturnType<typeof mock>).mock.calls[0];
     expect(name).toBe("api");
     expect(mode).toBe("host");
   });

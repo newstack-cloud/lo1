@@ -20,11 +20,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/discovery/registry.ts": {
-    "max-params": {
-      "count": 1
-    }
-  },
   "packages/cli/src/orchestrator/load.ts": {
     "max-depth": {
       "count": 1

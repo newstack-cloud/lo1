@@ -91,7 +91,7 @@ export function generateCompose(
   const infraServices: string[] = [];
 
   const registry = buildEndpointRegistry(config, toPlannedServices(plans, config.services), plans);
-  const envFor = containerEnvBuilder(config, registry);
+  const envFor = containerEnvBuilder(registry);
   const appServices = [
     ...addContainerServices(doc, config, plans, envFor),
     ...addPlannedServices(doc, registry, plans, envFor),
@@ -119,7 +119,6 @@ function serializeCompose(doc: ComposeDocument): string {
 }
 
 type ReplaceContainersOptions = {
-  config: WorkspaceConfig;
   workspaceDir: string;
   /** Every service in the workspace, for the containers' environment. */
   registry: EndpointRegistry;
@@ -132,11 +131,11 @@ type ReplaceContainersOptions = {
 export async function replacePlannedContainers(
   name: string,
   plan: ServicePlan,
-  { config, workspaceDir, registry }: ReplaceContainersOptions,
+  { workspaceDir, registry }: ReplaceContainersOptions,
 ): Promise<string> {
   const yaml = await readFile(join(workspaceDir, ".lo1", COMPOSE_FILE), "utf-8");
   const doc = parseYaml(yaml) as ComposeDocument;
-  const envFor = containerEnvBuilder(config, registry);
+  const envFor = containerEnvBuilder(registry);
   addPlannedServices(doc, registry, new Map([[name, plan]]), envFor);
   return serializeCompose(doc);
 }
@@ -158,12 +157,9 @@ type ContainerEnvBuilder = (
  * Compose expands `$` in these values. Only the text of the service's own env may use
  * that, so `$` is escaped in the rest.
  */
-export function containerEnvBuilder(
-  config: WorkspaceConfig,
-  registry: EndpointRegistry,
-): ContainerEnvBuilder {
+export function containerEnvBuilder(registry: EndpointRegistry): ContainerEnvBuilder {
   return (name, service, plannedEnv) =>
-    buildServiceEnv(name, service, config, registry, "container", {
+    buildServiceEnv(name, service, registry, "container", {
       plannedEnv,
       escape: escapeDollars,
     });
@@ -544,7 +540,7 @@ export async function preprocessServiceComposeFiles(
 ): Promise<void> {
   const lo1Dir = join(workspaceDir, ".lo1");
   await mkdir(lo1Dir, { recursive: true });
-  const envFor = containerEnvBuilder(config, registry);
+  const envFor = containerEnvBuilder(registry);
 
   for (const [name, service] of Object.entries(config.services)) {
     if (!service.compose || !usesComposeFile(service)) continue;

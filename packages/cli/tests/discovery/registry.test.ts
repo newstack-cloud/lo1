@@ -254,7 +254,7 @@ describe("buildServiceEnv", () => {
     const registry = buildEndpointRegistry(config);
     const service = config.services["users-api"] as ServiceConfig;
 
-    const env = buildServiceEnv("users-api", service, config, registry, "host");
+    const env = buildServiceEnv("users-api", service, registry, "host");
 
     expect(env["LO1_SERVICE_USERS_API_URL"]).toBeDefined();
     expect(env["LO1_SERVICE_NAME"]).toBe("users-api");
@@ -278,7 +278,7 @@ describe("buildServiceEnv", () => {
     const registry = buildEndpointRegistry(config);
     const service = config.services["users-api"] as ServiceConfig;
 
-    const env = buildServiceEnv("users-api", service, config, registry, "host");
+    const env = buildServiceEnv("users-api", service, registry, "host");
 
     expect(env["LO1_SERVICE_USERS_API_URL"]).toBe("service-value");
   });
@@ -290,7 +290,7 @@ describe("buildServiceEnv with variables that a plan sets", () => {
   const build = (env: Record<string, string>, plannedEnv: Record<string, string>) => {
     const problems: string[] = [];
     const service = { ...config.services["users-api"], env };
-    const built = buildServiceEnv("users-api", service, config, registry, "host", {
+    const built = buildServiceEnv("users-api", service, registry, "host", {
       plannedEnv,
       onProblem: (variable) => problems.push(variable),
     });

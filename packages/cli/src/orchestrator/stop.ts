@@ -426,7 +426,7 @@ export async function runServicePreStop(ctx: ServicePreStopContext): Promise<voi
 function rebuildHookEnv(
   name: string,
   service: ServiceConfig,
-  { handle, config, registry, emit }: ServicePreStopContext,
+  { handle, registry, emit }: ServicePreStopContext,
 ): { env: Record<string, string>; omit: string[] } {
   const missing: string[] = [];
   const reportMissing = (what: string, reason: string) => {
@@ -441,7 +441,7 @@ function rebuildHookEnv(
 
   const consumerMode = handle.type === "process" ? "host" : "container";
   const plannedEnv = processEnvOf(registry.plans.get(name));
-  const env = buildServiceEnv(name, service, config, registry, consumerMode, {
+  const env = buildServiceEnv(name, service, registry, consumerMode, {
     plannedEnv,
     onProblem: reportMissing,
     onLeftOut: reportMissing,
