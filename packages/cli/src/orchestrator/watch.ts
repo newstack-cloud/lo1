@@ -34,9 +34,14 @@ export type WatchOptions = {
 
 type Watcher = { controller: AbortController; iterator?: AsyncIterator<WatchSignal> };
 
+/** Only logs a failure, since an iterator that can't close mustn't keep lo1 from shutting down. */
 async function closeWatcher({ controller, iterator }: Watcher): Promise<void> {
-  controller.abort();
-  await iterator?.return?.();
+  try {
+    controller.abort();
+    await iterator?.return?.();
+  } catch (err) {
+    debug("closing a watcher failed: %s", err);
+  }
 }
 
 /** Whether two handles refer to different host processes or containers. */
@@ -46,6 +51,17 @@ function isDifferentInstance(held: ServiceHandle | undefined, recorded: ServiceH
   // Compose services are recreated by compose itself, whichever handle is used.
   return false;
 }
+
+/** State shared by all the watched services. */
+type Watching = {
+  /** Where teardown looks for what to stop, so a restarted service's new handle goes here. */
+  handles: ServiceHandle[];
+  ctx: RestartContext;
+  options: WatchOptions;
+  /** Restarts and preparations under way. */
+  inFlight: Set<Promise<void>>;
+  hasStopped: boolean;
+};
 
 /**
  * Follows each plugin's watch() for the services it owns, and restarts or prepares a
@@ -58,22 +74,11 @@ export function watchPluginServices(
   ctx: RestartContext,
   options: WatchOptions = {},
 ): WatchHandle {
-  const runExclusive = options.runExclusive ?? ((fn) => fn());
+  const watching: Watching = { handles, ctx, options, inFlight: new Set(), hasStopped: false };
   const watchers: Watcher[] = [];
-  const inFlight = new Set<Promise<void>>();
-  const actions = {
-    restart: { label: "Restarting", run: restartAndReplace },
-    prepare: { label: "Preparing", run: prepareAgain },
-  };
-  let stopped = false;
-
-  // An iterator that fails to close mustn't keep lo1 from shutting down.
-  const close = (watcher: Watcher) =>
-    void closeWatcher(watcher).catch((err: unknown) => debug("closing a watcher failed: %s", err));
-
   const closeAll = () => {
-    stopped = true;
-    watchers.forEach(close);
+    watching.hasStopped = true;
+    for (const watcher of watchers) void closeWatcher(watcher);
   };
 
   try {
@@ -89,7 +94,7 @@ export function watchPluginServices(
         signal: watcher.controller.signal,
       });
       watcher.iterator = iterable[Symbol.asyncIterator]();
-      void follow(name, watcher, watcher.iterator);
+      void follow(name, watcher, watcher.iterator, watching);
     }
   } catch (err) {
     // Don't leave the watchers that did start running behind a failed setup.
@@ -97,90 +102,111 @@ export function watchPluginServices(
     throw err;
   }
 
-  /** Follows a service's signals until watching stops or its plugin fails. */
-  async function follow(name: string, watcher: Watcher, iterator: AsyncIterator<WatchSignal>) {
-    debug("watching %s", name);
-    try {
-      await actOnSignals(name, iterator);
-    } catch (err) {
-      if (stopped) {
-        // Expected: an iterator may reject with an AbortError when it's told to stop.
-        debug("%s's watcher ended with: %s", name, err);
-        return;
-      }
-      close(watcher);
-      ctx.emit({ kind: "error", message: `Watching "${name}" failed: ${String(err)}` });
-    }
-  }
-
-  async function actOnSignals(name: string, iterator: AsyncIterator<WatchSignal>) {
-    while (!stopped) {
-      const next = await iterator.next();
-      if (next.done || stopped) return;
-
-      const { action, reason } = next.value;
-      if (!Object.hasOwn(actions, action)) {
-        const message = `The plugin watching "${name}" asked for "${action}", which lo1 can't do`;
-        ctx.emit({ kind: "error", message });
-        continue;
-      }
-
-      const { label, run } = actions[action];
-      ctx.emit({ kind: "phase", phase: `${label} ${name}: ${reason}` });
-      const work = runExclusive(() => run(name)).catch((err: unknown) =>
-        reportFailure(`${label} "${name}"`, err),
-      );
-      inFlight.add(work);
-      await work;
-      inFlight.delete(work);
-    }
-  }
-
-  /** The handle to restart from: ours, unless `lo1 restart` has replaced the service since. */
-  async function currentHandle(name: string, held: ServiceHandle | undefined) {
-    const recorded = await options.recordedHandle?.(name);
-    if (!recorded || !isDifferentInstance(held, recorded)) return held;
-    debug("%s was restarted elsewhere; restarting from the recorded handle", name);
-    return recorded;
-  }
-
-  async function reload(name: string): Promise<RestartContext> {
-    return { ...ctx, ...(await options.reload?.(name)) };
-  }
-
-  async function restartAndReplace(name: string) {
-    const held = handles.find((h) => h.serviceName === name);
-    const current = await currentHandle(name, held);
-    // Replaced as soon as it's running, so that teardown stops it even if a later step fails.
-    const onStarted = async (handle: ServiceHandle) => {
-      const index = handles.findIndex((h) => h.serviceName === name);
-      if (index === -1) handles.push(handle);
-      else handles[index] = handle;
-      await options.onReplaced?.(handle);
-    };
-    const latest = await reload(name);
-    try {
-      await restartService(name, current, { ...latest, onStarted });
-    } finally {
-      await options.onFinished?.(name);
-    }
-  }
-
-  async function prepareAgain(name: string) {
-    await prepareService(name, await reload(name));
-  }
-
-  function reportFailure(what: string, err: unknown) {
-    // Expected on Ctrl+C, which ends whatever lo1 is doing.
-    if (ctx.signal?.aborted) return debug("%s was interrupted: %s", what, err);
-    const message = err instanceof Error ? err.message : String(err);
-    ctx.emit({ kind: "error", message: `${what} failed: ${message}` });
-  }
-
   return {
     stop: async () => {
       closeAll();
-      await Promise.allSettled([...inFlight]);
+      await Promise.allSettled([...watching.inFlight]);
     },
   };
+}
+
+/** Follows a service's signals until watching stops or its plugin fails. */
+async function follow(
+  name: string,
+  watcher: Watcher,
+  iterator: AsyncIterator<WatchSignal>,
+  watching: Watching,
+): Promise<void> {
+  debug("watching %s", name);
+  try {
+    await actOnSignals(name, iterator, watching);
+  } catch (err) {
+    if (watching.hasStopped) {
+      // Expected: an iterator may reject with an AbortError when it's told to stop.
+      debug("%s's watcher ended with: %s", name, err);
+      return;
+    }
+    void closeWatcher(watcher);
+    watching.ctx.emit({ kind: "error", message: `Watching "${name}" failed: ${String(err)}` });
+  }
+}
+
+const actions = {
+  restart: { label: "Restarting", run: restartAndReplace },
+  prepare: { label: "Preparing", run: prepareAgain },
+};
+
+async function actOnSignals(
+  name: string,
+  iterator: AsyncIterator<WatchSignal>,
+  watching: Watching,
+): Promise<void> {
+  const { ctx, inFlight } = watching;
+  const runExclusive = watching.options.runExclusive ?? ((fn) => fn());
+  while (!watching.hasStopped) {
+    const next = await iterator.next();
+    if (next.done || watching.hasStopped) return;
+
+    const { action, reason } = next.value;
+    if (!Object.hasOwn(actions, action)) {
+      const message = `The plugin watching "${name}" asked for "${action}", which lo1 can't do`;
+      ctx.emit({ kind: "error", message });
+      continue;
+    }
+
+    const { label, run } = actions[action];
+    ctx.emit({ kind: "phase", phase: `${label} ${name}: ${reason}` });
+    const work = runExclusive(() => run(name, watching)).catch((err: unknown) =>
+      reportFailure(`${label} "${name}"`, err, ctx),
+    );
+    inFlight.add(work);
+    await work;
+    inFlight.delete(work);
+  }
+}
+
+async function restartAndReplace(name: string, watching: Watching): Promise<void> {
+  const { handles, options } = watching;
+  const held = handles.find((h) => h.serviceName === name);
+  const current = await currentHandle(name, held, options);
+  // Replaced as soon as it's running, so that teardown stops it even if a later step fails.
+  const onStarted = async (handle: ServiceHandle) => {
+    const index = handles.findIndex((h) => h.serviceName === name);
+    if (index === -1) handles.push(handle);
+    else handles[index] = handle;
+    await options.onReplaced?.(handle);
+  };
+  const latest = await reload(name, watching);
+  try {
+    await restartService(name, current, { ...latest, onStarted });
+  } finally {
+    await options.onFinished?.(name);
+  }
+}
+
+async function prepareAgain(name: string, watching: Watching): Promise<void> {
+  await prepareService(name, await reload(name, watching));
+}
+
+/** The handle to restart from: ours, unless `lo1 restart` has replaced the service since. */
+async function currentHandle(
+  name: string,
+  held: ServiceHandle | undefined,
+  { recordedHandle }: WatchOptions,
+): Promise<ServiceHandle | undefined> {
+  const recorded = await recordedHandle?.(name);
+  if (!recorded || !isDifferentInstance(held, recorded)) return held;
+  debug("%s was restarted elsewhere; restarting from the recorded handle", name);
+  return recorded;
+}
+
+async function reload(name: string, { ctx, options }: Watching): Promise<RestartContext> {
+  return { ...ctx, ...(await options.reload?.(name)) };
+}
+
+function reportFailure(what: string, err: unknown, { signal, emit }: RestartContext): void {
+  // Expected on Ctrl+C, which ends whatever lo1 is doing.
+  if (signal?.aborted) return debug("%s was interrupted: %s", what, err);
+  const message = err instanceof Error ? err.message : String(err);
+  emit({ kind: "error", message: `${what} failed: ${message}` });
 }

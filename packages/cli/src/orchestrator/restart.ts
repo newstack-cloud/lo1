@@ -120,6 +120,36 @@ function describeChange(before: Planned, after: Planned): string | undefined {
 }
 
 /**
+ * Runs the current instance's preStop hook, writes the Compose file that has the new one's
+ * containers, then stops it. If this fails or is interrupted before that, it's left running.
+ */
+async function stopCurrent(
+  name: string,
+  current: ServiceHandle | undefined,
+  ctx: RestartContext,
+  composeYaml: string | undefined,
+): Promise<void> {
+  const { initTask } = ctx.config.services[name];
+  // A finished init task has only its record left, but one still running is a process.
+  const isRunning = current?.running && (!initTask || current.type === "process");
+  if (isRunning) await runPreStop(name, current, ctx);
+  // From here on the old instance goes, so this is the last point at which it can be kept.
+  if (ctx.signal?.aborted) {
+    throw new RestartError(`Restart interrupted. "${name}" hasn't been restarted.`);
+  }
+
+  if (composeYaml) await ctx.deps.writeComposeFile(composeYaml, ctx.workspaceDir);
+  // `container` was recorded by lo1 0.5 or earlier, which ran plugin containers outside
+  // Compose. stop() removes it even when it has exited.
+  if (isRunning || current?.type === "container") {
+    await current.stop();
+    current.releaseLogs?.();
+  }
+  if (isRunning) ctx.emit({ kind: "service", service: name, status: "stopped" });
+  ctx.emit({ kind: "service", service: name, status: "starting" });
+}
+
+/**
  * Stops a service (running its preStop hook) and starts it again, waiting for it to be ready.
  * An init task is simply run again and waited on. `plan` is what `planRestart` gave.
  *
@@ -140,26 +170,8 @@ export async function restartService(
   reportLeftOutVariables(name, ownCtx, planned !== undefined);
   const composeYaml = planned && (await prepareComposeFile(name, planned, ownCtx));
 
-  const replaceCurrent = async () => {
-    // A finished init task has only its record left, but one still running is a process.
-    const isRunning = current?.running && (!serviceConfig.initTask || current.type === "process");
-    if (isRunning) await runPreStop(name, current, ownCtx);
-    // From here on the old instance goes, so this is the last point at which it can be kept.
-    if (ctx.signal?.aborted) {
-      throw new RestartError(`Restart interrupted. "${name}" hasn't been restarted.`);
-    }
-
-    if (composeYaml) await ctx.deps.writeComposeFile(composeYaml, ctx.workspaceDir);
-    // `container` was recorded by lo1 0.5 or earlier, which ran plugin containers outside
-    // Compose. stop() removes it even when it has exited.
-    if (isRunning || current?.type === "container") {
-      await current.stop();
-      current.releaseLogs?.();
-    }
-    if (isRunning) ctx.emit({ kind: "service", service: name, status: "stopped" });
-    ctx.emit({ kind: "service", service: name, status: "starting" });
-  };
-  if (!planned) await replaceCurrent();
+  const beforeStarting = () => stopCurrent(name, current, ownCtx, composeYaml);
+  if (!planned) await beforeStarting();
 
   let hasStarted = false;
   try {
@@ -172,7 +184,7 @@ export async function restartService(
       compose: ctx.compose,
       ...(planned && {
         plugin: createLifecycle(name, planned, ownCtx),
-        beforeStarting: replaceCurrent,
+        beforeStarting,
       }),
       detached: ctx.detached,
       recreate: true,
