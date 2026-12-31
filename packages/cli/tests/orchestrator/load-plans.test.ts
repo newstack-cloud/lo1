@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkspaceConfig } from "@lo1/sdk";
+import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import { loadPlans } from "../../src/orchestrator/load";
 
 describe("loadPlans", () => {
@@ -24,13 +24,13 @@ describe("loadPlans", () => {
         return { api: 1, plan: ${plan} };
       };`,
     );
-    const service = {
+    const service: ServiceConfig = {
       type: "box",
       path: ".",
       mode: "dev",
       dependsOn: [],
       initTask: false,
-    } as const;
+    };
     const config: WorkspaceConfig = {
       version: "1",
       name: "shop",
