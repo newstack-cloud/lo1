@@ -154,7 +154,7 @@ function checkVariables(
     onLeftOut: (variable: string, reason: string) => handlers.onLeftOut?.(owner, variable, reason),
   });
   const plan = registry.plans.get(name);
-  buildServiceEnv(name, service, registry.config, registry, consumer, {
+  buildServiceEnv(name, service, registry, consumer, {
     plannedEnv: plan && plannedEnvOf(plan),
     ...handlersFor(name),
   });

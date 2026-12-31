@@ -135,7 +135,6 @@ export async function startService(
   const env = deps.buildServiceEnv(
     serviceName,
     serviceConfig,
-    options.config,
     options.registry,
     runner === "process" ? "host" : "container",
     { plannedEnv, onLeftOut: (variable) => missing.push(variable) },

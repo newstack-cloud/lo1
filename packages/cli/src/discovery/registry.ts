@@ -203,7 +203,6 @@ function leaveOutAll(env: Record<string, string>, onLeftOut: VariableHandlers["o
 export function buildServiceEnv(
   serviceName: string,
   serviceConfig: ServiceConfig,
-  config: WorkspaceConfig,
   registry: EndpointRegistry,
   consumerMode: Consumer,
   { plannedEnv = {}, escape = (value) => value, onProblem, onLeftOut }: ServiceEnvOptions = {},
@@ -242,6 +241,6 @@ export function buildServiceEnv(
       handlers,
     ),
     LO1_SERVICE_NAME: serviceName,
-    LO1_WORKSPACE_NAME: config.name,
+    LO1_WORKSPACE_NAME: registry.config.name,
   };
 }
