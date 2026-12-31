@@ -266,6 +266,64 @@ async function runWorkspacePreStop(
   }
 }
 
+/**
+ * The config, changed by the options in the state file that `lo1 up` ran with if there is one.
+ * Null if the config can't be read.
+ */
+async function readStartedConfig(
+  state: WorkspaceState | null,
+  loadConfig: StopDeps["loadConfig"],
+): Promise<WorkspaceConfig | null> {
+  let declared: WorkspaceConfig;
+  try {
+    declared = await loadConfig();
+  } catch {
+    return null;
+  }
+  return state ? applyStartOptions(declared, state) : declared;
+}
+
+/**
+ * Stops only the caller's own services, and says what may be left. There can be no state file
+ * when .lo1 was deleted while `lo1 up` was running, for example.
+ */
+async function stopWithoutState(handles: ServiceHandle[], ctx: StopServicesContext): Promise<void> {
+  ctx.emit({
+    kind: "error",
+    message: "The state file is missing, so shared infrastructure may be left running",
+  });
+  await stopServiceHandles(handles, ctx);
+}
+
+/**
+ * The caller's own handles and any other processes in the state file, or everything in the state
+ * file for a caller that has no handles.
+ */
+function findHandlesToStop(
+  state: WorkspaceState,
+  own: ServiceHandle[] | undefined,
+  exec: StopDeps["exec"],
+): ServiceHandle[] {
+  if (!own) return hydrateHandles(state, exec);
+  return [...own, ...untrackedProcessHandles(state, own, exec)];
+}
+
+/** Removes the run's containers and network, then its state file unless another run has it. */
+async function removeRun(
+  state: WorkspaceState,
+  { workspaceDir, emit }: StopServicesContext,
+  clean: boolean | undefined,
+  deps: StopDeps,
+): Promise<void> {
+  const phase = clean ? "Removing infrastructure (volumes + orphans)" : "Stopping infrastructure";
+  emit({ kind: "phase", phase });
+  await removeInfrastructure(state, { clean }, deps);
+
+  if (!(await isReplaced(deps.readState, workspaceDir, state.runId))) {
+    await deps.removeState(workspaceDir);
+  }
+}
+
 export async function stopWorkspace(
   options: StopOptions,
   overrides: Partial<StopDeps> = {},
@@ -282,8 +340,7 @@ export async function stopWorkspace(
     return;
   }
 
-  const declared = await deps.loadConfig().catch(() => null);
-  const config = declared && state ? applyStartOptions(declared, state) : declared;
+  const config = await readStartedConfig(state, deps.loadConfig);
   const servicesContext = {
     config,
     workspaceDir,
@@ -294,15 +351,7 @@ export async function stopWorkspace(
     signal: options.signal,
   };
 
-  if (!state) {
-    // Such as when .lo1 was deleted while `lo1 up` was running.
-    emit({
-      kind: "error",
-      message: "The state file is missing, so shared infrastructure may be left running",
-    });
-    await stopServiceHandles(options.handles ?? [], servicesContext);
-    return;
-  }
+  if (!state) return stopWithoutState(options.handles ?? [], servicesContext);
 
   if (config) await runWorkspacePreStop(config, servicesContext);
 
@@ -314,9 +363,7 @@ export async function stopWorkspace(
     return;
   }
 
-  const handles = options.handles
-    ? [...options.handles, ...untrackedProcessHandles(latest, options.handles, deps.exec)]
-    : hydrateHandles(latest, deps.exec);
+  const handles = findHandlesToStop(latest, options.handles, deps.exec);
   debug("stopWorkspace: %d handles to stop", handles.length);
 
   await stopServiceHandles(handles, servicesContext);
@@ -331,21 +378,7 @@ export async function stopWorkspace(
   const restarted = untrackedProcessHandles(recorded, handles, deps.exec);
   await Promise.all(restarted.map((handle) => handle.stop()));
 
-  const phase = options.clean
-    ? "Removing infrastructure (volumes + orphans)"
-    : "Stopping infrastructure";
-  emit({ kind: "phase", phase });
-  await deps.composeDown({
-    projectName: state.projectName,
-    fileArgs: state.fileArgs,
-    cwd: state.workspaceDir,
-    clean: options.clean,
-  });
-  await deps.removeNetwork(state.projectName, networkId(state.workspaceName));
-
-  if (!(await isReplaced(deps.readState, workspaceDir, state.runId))) {
-    await deps.removeState(workspaceDir);
-  }
+  await removeRun(state, servicesContext, options.clean, deps);
   emit({ kind: "phase", phase: "Stopped" });
 }
 
