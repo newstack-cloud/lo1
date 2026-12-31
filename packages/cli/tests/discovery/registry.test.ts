@@ -18,6 +18,7 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
         port: 8080,
         mode: "dev",
         dependsOn: [],
+        initTask: false,
       },
       "orders-api": {
         type: "custom",
@@ -25,6 +26,7 @@ function makeConfig(overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
         port: 8081,
         mode: "container",
         dependsOn: [],
+        initTask: false,
       },
     },
     ...overrides,
@@ -60,8 +62,9 @@ describe("buildEndpointRegistry", () => {
       scheme: "redis",
       mode: "container",
       dependsOn: [],
+      initTask: false,
     };
-    const config = makeConfig({ proxy: { enabled: true, tld: "local" }, services: { cache } });
+    const config = makeConfig({ proxy: { enabled: true, port: 80, tld: "local" }, services: { cache } });
     const registry = buildEndpointRegistry(config);
 
     const fromHost = buildDiscoveryEnvVars(registry, "host");
@@ -81,6 +84,7 @@ describe("buildEndpointRegistry", () => {
           path: "./svc",
           mode: "dev",
           dependsOn: [],
+          initTask: false,
         },
         "has-port": {
           type: "service",
@@ -88,6 +92,7 @@ describe("buildEndpointRegistry", () => {
           port: 3000,
           mode: "dev",
           dependsOn: [],
+          initTask: false,
         },
       },
     });
@@ -106,6 +111,7 @@ describe("buildEndpointRegistry", () => {
           port: 3000,
           mode: "skip",
           dependsOn: [],
+          initTask: false,
         },
       },
     });
@@ -159,6 +165,7 @@ describe("buildEndpointRegistry", () => {
           hostPort: 15432,
           mode: "container",
           dependsOn: [],
+          initTask: false,
         },
       },
     });
@@ -225,6 +232,7 @@ describe("buildDiscoveryEnvVars", () => {
           hostPort: 15432,
           mode: "container",
           dependsOn: [],
+          initTask: false,
         },
       },
     });
@@ -263,6 +271,7 @@ describe("buildServiceEnv", () => {
           mode: "dev",
           env: { LO1_SERVICE_USERS_API_URL: "service-value" },
           dependsOn: [],
+          initTask: false,
         },
       },
     });
