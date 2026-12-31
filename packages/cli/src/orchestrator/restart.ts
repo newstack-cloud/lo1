@@ -116,7 +116,9 @@ function describeChange(before: Planned, after: Planned): string | undefined {
     after.kind === "containers" &&
     !isDeepStrictEqual(before.containers, after.containers);
 
-  return hasOtherContainers ? "its set of containers has changed" : "its ports have changed";
+  return hasOtherContainers
+    ? "its set of containers has changed"
+    : "its ports, or the scheme of its URL, have changed";
 }
 
 /**

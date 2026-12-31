@@ -158,6 +158,16 @@ describe("serviceUrl", () => {
     expect(serviceUrl({ ...base, services: { db } }, "db")).toBe("postgres://localhost:15432");
   });
 
+  it("should use the scheme a plugin planned, and the proxy when it planned none", () => {
+    const urlFor = (scheme?: string) => {
+      const ports = { main: { container: "db", port: 5432, hostPort: 15432 } };
+      return serviceUrl(base, "db", { db: { kind: "containers", containers: ["db"], ports, scheme } });
+    };
+
+    expect(urlFor("postgres")).toBe("postgres://localhost:15432");
+    expect(urlFor()).toBe("http://db.shop.local");
+  });
+
   it("should use a service's first custom domain, over TLS when it's on", () => {
     const api = { ...base.services.api, proxy: { domain: ["shop.dev", "other.dev"] } };
     const tls = { enabled: true, port: 8443 };

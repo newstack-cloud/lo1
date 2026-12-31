@@ -1,12 +1,13 @@
 import { isAbsolute } from "node:path";
-import type {
-  ContainerBuild,
-  ContainerDef,
-  ContainerPort,
-  ContainerRun,
-  Mount,
-  ProcessRun,
-  ServicePlan,
+import {
+  serviceConfigSchema,
+  type ContainerBuild,
+  type ContainerDef,
+  type ContainerPort,
+  type ContainerRun,
+  type Mount,
+  type ProcessRun,
+  type ServicePlan,
 } from "@lo1/sdk";
 import { z } from "zod";
 
@@ -27,17 +28,22 @@ const buildSchema = z.strictObject({
   target: z.string().optional(),
 } satisfies Shape<ContainerBuild>);
 
+function countSources({ volume, path, inMemory }: Record<string, unknown>): number {
+  return [volume, path, inMemory].filter((source) => source !== undefined).length;
+}
+
 const mountSchema = z
   .strictObject({
     volume: z.string().regex(NAME_PATTERN, `A volume's name ${NAME_RULE}`).optional(),
     path: absolutePath.optional(),
+    inMemory: z.literal(true).optional(),
     target: z.string(),
     readOnly: z.boolean().optional(),
   } satisfies Shape<Mount>)
-  .refine(({ volume, path }) => (volume === undefined) !== (path === undefined), {
-    error: "Expected either a volume or a path",
+  .refine((mount) => countSources(mount) === 1, {
+    error: "Expected one of volume, path or inMemory",
   })
-  .refine(({ volume, readOnly }) => volume === undefined || readOnly === undefined, {
+  .refine(({ path, readOnly }) => path !== undefined || readOnly === undefined, {
     error: "Only a mount with a path can be readOnly",
   });
 
@@ -115,6 +121,7 @@ const planSchema = z.strictObject({
     error: ({ input }) =>
       `This version of lo1 can't run ${describeKind(input)}, only "containers" or "process"`,
   }),
+  scheme: serviceConfigSchema.shape.scheme,
   outputs: planFunction.optional(),
   dependentEnv: planFunction.optional(),
 } satisfies Shape<ServicePlan>);
@@ -144,6 +151,7 @@ export function checkPlan(plan: ServicePlan): CheckedPlan {
   return {
     plan: {
       run: result.data.run as ServicePlan["run"],
+      ...(result.data.scheme && { scheme: result.data.scheme }),
       // Still called on the plugin's own plan, which can be a class that uses `this`.
       ...(plan.outputs && { outputs: plan.outputs.bind(plan) }),
       ...(plan.dependentEnv && { dependentEnv: plan.dependentEnv.bind(plan) }),

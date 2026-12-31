@@ -13,7 +13,11 @@ export const serviceConfigSchema = z.object({
   path: z.string().default("."),
   port: z.number().optional(),
   hostPort: z.number().optional(),
-  /** What the service's URL starts with, such as `redis`. `http` by default. Not the proxy's. */
+  /**
+   * What the service's own URL starts with, such as `redis`. `http` by default. Leave it as
+   * `http` for a service that only gets HTTPS from the proxy. The proxy leaves out a service whose
+   * scheme isn't `http`, `https`, `ws` or `wss`.
+   */
   scheme: z
     .string()
     .regex(/^[a-zA-Z][a-zA-Z0-9+.-]*$/, 'Expected only the scheme, such as "redis"')

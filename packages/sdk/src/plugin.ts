@@ -120,6 +120,12 @@ export type PluginService<Config = unknown> = {
 export type ServicePlan = {
   run: ContainerRun | ProcessRun;
   /**
+   * What the service's URL starts with, such as `postgres`. `http` by default, and replaced by
+   * the service's `scheme` in `lo1.yaml`. The proxy leaves out a service whose scheme isn't
+   * `http`, `https`, `ws` or `wss`.
+   */
+  scheme?: string | undefined;
+  /**
    * Values that `${{ <service>.<output> }}` in `lo1.yaml` can refer to. A name can have
    * letters, digits, `.`, `-` and `_`. Services that list this one in `dependsOn` also get
    * each as a variable, such as `LO1_SERVICE_DB_ADMIN_URL` for `adminUrl` of `db`.
@@ -264,6 +270,14 @@ export type Mount =
       path: string;
       target: string;
       readOnly?: boolean;
+    }
+  | {
+      /**
+       * Keeps what's written to `target` in memory, with no volume. It's lost when the container
+       * stops, and counts towards the memory that Docker can use.
+       */
+      inMemory: true;
+      target: string;
     };
 
 /**

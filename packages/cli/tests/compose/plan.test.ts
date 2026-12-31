@@ -67,6 +67,19 @@ describe("generateCompose with plans", () => {
     });
   });
 
+  it("should give an in-memory mount no volume to clean up", () => {
+    const main: Partial<ContainerDef> = { mounts: [{ inMemory: true, target: "/data" }] };
+
+    const { yaml } = generateCompose(makeConfig({ db: {} }), new Map([["db", plan(main)]]));
+
+    const { services, volumes } = Bun.YAML.parse(yaml) as {
+      services: Record<string, ComposeService>;
+      volumes?: Record<string, unknown>;
+    };
+    expect(services.db.volumes).toEqual([{ type: "tmpfs", target: "/data" }] as never);
+    expect(Object.keys(volumes ?? {}).filter((name) => name.startsWith("db"))).toEqual([]);
+  });
+
   // Compose's parser reads an unquoted 1_000 as the number 1000.
   it("should quote text that looks like a number", () => {
     const config = makeConfig({ db: {} });
