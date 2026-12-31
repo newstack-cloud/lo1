@@ -1,6 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import type { WorkspaceConfig } from "@lo1/sdk";
-import { collectDomains, serviceUrl } from "../../src/proxy/domains";
+import { collectDomains, findProxyUrl, serviceUrl } from "../../src/proxy/domains";
 
 function makeConfig(
   services: Record<string, Record<string, unknown>>,
@@ -90,6 +90,20 @@ describe("collectDomains", () => {
     expect(domains).toHaveLength(3);
   });
 
+  it("should leave out a service that isn't HTTP, along with its own domain and path", () => {
+    const config = makeConfig({
+      cache: { port: 6379, scheme: "redis", proxy: { domain: "cache.dev", pathPrefix: "/cache" } },
+    });
+
+    expect(collectDomains(config)).toEqual([]);
+  });
+
+  it.each(["http", "HTTPS", "ws", "wss"])("should include a service whose scheme is %s", (scheme) => {
+    expect(collectDomains(makeConfig({ api: { port: 3000, scheme } }))).toEqual([
+      "api.my-app.local",
+    ]);
+  });
+
   it("should use custom tld from proxy config", () => {
     const config = makeConfig(
       { api: { port: 3000 } },
@@ -136,6 +150,27 @@ describe("serviceUrl", () => {
     const db = { ...base.services.db, scheme: "postgres" };
     const withScheme = { ...noProxy, services: { ...base.services, db } };
     expect(serviceUrl(withScheme, "db")).toBe("postgres://localhost:15432");
+  });
+
+  it("should go straight to the host port of a service that isn't HTTP", () => {
+    const db = { ...base.services.db, scheme: "postgres" };
+
+    expect(serviceUrl({ ...base, services: { db } }, "db")).toBe("postgres://localhost:15432");
+  });
+
+  it("should use a service's first custom domain, over TLS when it's on", () => {
+    const api = { ...base.services.api, proxy: { domain: ["shop.dev", "other.dev"] } };
+    const tls = { enabled: true, port: 8443 };
+    const proxy = { enabled: true, port: 80, tld: "local", tls } as WorkspaceConfig["proxy"];
+
+    expect(serviceUrl({ ...base, proxy, services: { api } }, "api")).toBe("https://shop.dev:8443");
+  });
+
+  it("should have no URL for an init task, through the proxy or directly", () => {
+    const config = { ...base, services: { api: { ...base.services.api, initTask: true } } };
+
+    expect(findProxyUrl(config, "api")).toBeUndefined();
+    expect(serviceUrl(config, "api")).toBeUndefined();
   });
 
   it("should have no URL for a service without a port", () => {

@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AcmeConfig, WorkspaceConfig } from "@lo1/sdk";
-import { HOST_GATEWAY, serviceAddress, type PlannedServices } from "../discovery/ports";
+import { HOST_GATEWAY, canProxy, serviceAddress, type PlannedServices } from "../discovery/ports";
 import { collectDomains } from "./domains";
 import {
   getAcmeConfig,
@@ -85,7 +85,7 @@ function buildRouteMap(
 
   for (const [name, service] of Object.entries(config.services)) {
     const address = serviceAddress(name, service, planned);
-    if (!address) continue;
+    if (!address || !canProxy(address)) continue;
 
     const host = address.mode === "container" ? address.container : HOST_GATEWAY;
     const upstream = `${host}:${address.port}`;

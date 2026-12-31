@@ -4,6 +4,7 @@ import { plannedEnvOf, type ServicePlans } from "../compose/plan";
 import { getMessage } from "../plugin/import";
 import {
   findPlannedService,
+  canProxy,
   HOST_GATEWAY,
   serviceAddress,
   type Consumer,
@@ -32,7 +33,8 @@ export type ServiceEndpoint = {
   scheme: string;
   internalUrl: string;
   externalUrl: string;
-  proxyUrl: string;
+  /** Unset for a service that the proxy can't serve. */
+  proxyUrl?: string;
   /** `dev` for a host process. */
   mode: "dev" | "container";
 };
@@ -61,8 +63,7 @@ export function buildEndpointRegistry(
     const address = serviceAddress(name, service, planned);
     if (!address) continue;
 
-    const { container, port, hostPort, mode } = address;
-    const scheme = service.scheme ?? "http";
+    const { container, port, hostPort, mode, scheme } = address;
     endpoints.set(name, {
       name,
       port,
@@ -70,7 +71,7 @@ export function buildEndpointRegistry(
       scheme,
       internalUrl: `${scheme}://${container}:${port}`,
       externalUrl: `${scheme}://localhost:${hostPort}`,
-      proxyUrl: `${proxyScheme}://${name}.${config.name}.${tld}`,
+      ...(canProxy(address) && { proxyUrl: `${proxyScheme}://${name}.${config.name}.${tld}` }),
       mode,
     });
   }
@@ -115,7 +116,7 @@ export function buildDiscoveryEnvVars(
     const port = isContainer ? containerFacingPort(endpoint) : endpoint.hostPort;
     env[`LO1_SERVICE_${key}_URL`] = url;
     env[`LO1_SERVICE_${key}_PORT`] = String(port);
-    env[`LO1_SERVICE_${key}_PROXY_URL`] = endpoint.proxyUrl;
+    if (endpoint.proxyUrl) env[`LO1_SERVICE_${key}_PROXY_URL`] = endpoint.proxyUrl;
   }
 
   return env;

@@ -1,5 +1,5 @@
 import type { WorkspaceConfig } from "@lo1/sdk";
-import { serviceAddress, type PlannedServices } from "../discovery/ports";
+import { canProxy, serviceAddress, type PlannedServices } from "../discovery/ports";
 
 /**
  * Collects all proxy domains from workspace config.
@@ -14,7 +14,8 @@ export function collectDomains(config: WorkspaceConfig, planned: PlannedServices
   const domains = new Set<string>();
 
   for (const [name, service] of Object.entries(config.services)) {
-    if (!serviceAddress(name, service, planned)) continue;
+    const address = serviceAddress(name, service, planned);
+    if (!address || !canProxy(address)) continue;
 
     domains.add(`${name}.${baseDomain}`);
 
@@ -39,10 +40,39 @@ function portSuffix(port: number, defaultPort: number): string {
   return port === defaultPort ? "" : `:${port}`;
 }
 
+function proxyOrigin(proxy: WorkspaceConfig["proxy"], domain: string): string {
+  if (proxy?.tls?.enabled === true) {
+    return `https://${domain}${portSuffix(proxy.tls.port ?? 443, 443)}`;
+  }
+
+  return `http://${domain}${portSuffix(proxy?.port ?? 80, 80)}`;
+}
+
 /**
- * The URL to open a service at: through the proxy on its first domain, or
- * straight to its host port when the proxy is disabled. Undefined for
- * services with no port, skip-mode services and init tasks.
+ * A service's URL through the proxy, on its first domain. Undefined when the proxy is disabled
+ * or doesn't serve it, and for services with no port, skip-mode services and init tasks.
+ */
+export function findProxyUrl(
+  config: WorkspaceConfig,
+  name: string,
+  planned: PlannedServices = {},
+): string | undefined {
+  const { proxy } = config;
+  const service = config.services[name];
+  const address = service && serviceAddress(name, service, planned);
+  if (proxy?.enabled === false || !address || service.initTask || !canProxy(address)) {
+    return undefined;
+  }
+
+  const domain =
+    [service.proxy?.domain].flat()[0] ?? `${name}.${config.name}.${proxy?.tld ?? "local"}`;
+  return proxyOrigin(proxy, domain);
+}
+
+/**
+ * The URL to reach a service at from this machine: through the proxy, or straight to its host
+ * port when the proxy doesn't serve it. Undefined for services with no port, skip-mode services
+ * and init tasks.
  */
 export function serviceUrl(
   config: WorkspaceConfig,
@@ -53,17 +83,5 @@ export function serviceUrl(
   const address = service && serviceAddress(name, service, planned);
   if (!address || service.initTask) return undefined;
 
-  if (config.proxy?.enabled === false) {
-    return `${service.scheme ?? "http"}://localhost:${address.hostPort}`;
-  }
-
-  const tls = config.proxy?.tls?.enabled === true;
-  const suffix = tls
-    ? portSuffix(config.proxy?.tls?.port ?? 443, 443)
-    : portSuffix(config.proxy?.port ?? 80, 80);
-  const custom = service.proxy?.domain;
-  const domain =
-    (Array.isArray(custom) ? custom[0] : custom) ??
-    `${name}.${config.name}.${config.proxy?.tld ?? "local"}`;
-  return `${tls ? "https" : "http"}://${domain}${suffix}`;
+  return findProxyUrl(config, name, planned) ?? `${address.scheme}://localhost:${address.hostPort}`;
 }

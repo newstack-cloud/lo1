@@ -113,7 +113,8 @@ function findOutputNames(
   name: string,
   consumer: Consumer,
 ): Map<string, boolean> {
-  const standard = registry.endpoints.has(name) ? ["url", "port", "proxyUrl"] : [];
+  const endpoint = registry.endpoints.get(name);
+  const standard = endpoint ? ["url", "port", ...(endpoint.proxyUrl ? ["proxyUrl"] : [])] : [];
   const outputs = new Map(standard.map((output) => [output, false]));
   // Outputs that fail are reported if a checked service needs them.
   problemsOf(name, () => {
