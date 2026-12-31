@@ -2,11 +2,18 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "platformAutomerge is off so that Renovate itself waits for every check, not only the ones main requires.",
-    "rebaseWhen replaces the preset's \"conflicted\", because main only accepts pull requests that are up to date with it."
+    "rebaseWhen replaces the preset's \"conflicted\", because main only accepts pull requests that are up to date with it.",
+    "schedule widens the preset's \"before 6am on monday\", because GitHub can start scheduled runs hours late.",
+    "Renovate makes the security fixes here, because Dependabot doesn't make them for Bun. The preset turns vulnerabilityAlerts off, and its settings apply to fixes found through OSV too."
   ],
   "extends": ["github>newstack-cloud/renovate-config"],
   "platformAutomerge": false,
   "rebaseWhen": "auto",
+  "schedule": ["on monday"],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
   "packageRules": [
     {
       "description": "release-please linked-versions sets these versions.",

@@ -74,11 +74,15 @@ bun run --filter @lo1/sdk build
 | npm minor and patch, at least 3 days old | One grouped pull request a week, merged by Renovate once every check passes |
 | GitHub Actions, including majors (despite their `major-update` label) | Grouped, and merged the same way |
 | Actions in `release-please.yml` and `renovate.yml` | Grouped, for a maintainer to review and merge, since no pull request runs those workflows |
+| npm security fix for a package in a `package.json`, `overrides` included | Its own pull request on Renovate's next run, whatever the day or the release's age, and merged the same way unless it's a major version |
 | npm major | Its own pull request, labelled `major-update`, for a maintainer to review and merge |
 | The supported Node version, and `examples/` | Updated by hand |
 
-Nothing opens security fixes for packages that are only in `bun.lock`. `bun audit` fails CI on a
-high or critical advisory, which also stops Renovate merging until someone fixes it.
+Renovate finds vulnerable versions through [OSV](https://osv.dev), since Dependabot doesn't make
+security fixes for Bun. Nothing opens them for packages that are only in `bun.lock`. `bun audit`
+fails CI on a high or critical advisory, which also stops Renovate merging anything that doesn't
+fix it. For a package that's only in `bun.lock`, add a fixed version to `overrides` in the root
+`package.json`.
 
 ## Testing
 
