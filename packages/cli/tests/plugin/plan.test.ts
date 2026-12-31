@@ -169,9 +169,34 @@ describe("planServices", () => {
     ["a relative mount", planMain({ mounts: [{ path: "conf", target: "/c" }] }), "absolute path"],
     ["a mount with no target", planMain({ mounts: [{ volume: "data" }] }), "mounts.0.target"],
     [
-      "a mount of both kinds",
+      "a mount with both a volume and a path",
       planMain({ mounts: [{ volume: "data", path: "/d", target: "/d" }] }),
-      "either a volume or a path",
+      "one of volume, path or inMemory",
+    ],
+    [
+      "a mount that's both in memory and a volume",
+      planMain({ mounts: [{ volume: "data", inMemory: true, target: "/d" }] }),
+      "one of volume, path or inMemory",
+    ],
+    [
+      "a mount that isn't of any kind",
+      planMain({ mounts: [{ target: "/d" }] }),
+      "one of volume, path or inMemory",
+    ],
+    [
+      "a mount with inMemory set to false",
+      planMain({ mounts: [{ inMemory: false, target: "/d" }] }),
+      "mounts.0.inMemory",
+    ],
+    [
+      "a read-only in-memory mount",
+      planMain({ mounts: [{ inMemory: true, target: "/d", readOnly: true }] }),
+      "Only a mount with a path",
+    ],
+    [
+      "a scheme that can't start a URL",
+      { ...planMain({}), scheme: "postgres://" },
+      "plan.scheme",
     ],
     [
       "a read-only volume",

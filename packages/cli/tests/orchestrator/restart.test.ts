@@ -244,10 +244,22 @@ describe("restartService", () => {
       const running = makeHandle("orders");
 
       await expect(restartService("orders", running, ctx)).rejects.toThrow(
-        'Service "orders" needs lo1 up to run again, because its ports have changed',
+        'Service "orders" needs lo1 up to run again, because its ports, or the scheme of its URL, have changed',
       );
 
       expect(running.stop).not.toHaveBeenCalled();
+    });
+
+    it("should refuse when the plugin plans a different scheme", async () => {
+      const run = { kind: "process" as const, command: "run" };
+      const ctx = contextFor(() => ({ run, scheme: "redis" }), {
+        config: { ...config, services: { orders: service({ type: "custom", port: 4000, command: undefined }) } },
+        plannedServices: { orders: { kind: "process", port: 4000 } },
+      });
+
+      await expect(restartService("orders", makeHandle("orders"), ctx)).rejects.toThrow(
+        "the scheme of its URL, have changed",
+      );
     });
   });
 

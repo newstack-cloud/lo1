@@ -126,6 +126,55 @@ describe("references between services", () => {
     });
   });
 
+  it("should use the scheme a plugin plans, and offer no proxy URL if it isn't HTTP", async () => {
+    let proxyUrl: string | undefined = "not asked for";
+    workspace = await createWorkspace({
+      proxy: { enabled: true },
+      plugin: {
+        plan: () => ({
+          run: {
+            kind: "containers",
+            containers: { main: { image: "db:1" } },
+            ports: { main: { port: 5432 } },
+          },
+          scheme: "postgres",
+          outputs: (from) => {
+            proxyUrl = from.proxyUrl;
+            return {};
+          },
+        }),
+      },
+      services: { db: { type: "box", path: "." }, api: { ...api, env: { DB: "${{ db.url }}" } } },
+    });
+
+    const { plannedServices } = await workspace.up();
+
+    const { env } = workspace.processes.api;
+    expect(env).toMatchObject({
+      DB: "postgres://localhost:5432",
+      LO1_SERVICE_DB_URL: "postgres://localhost:5432",
+    });
+    expect(env).not.toHaveProperty("LO1_SERVICE_DB_PROXY_URL");
+    expect(proxyUrl).toBeUndefined();
+    // Later commands only have what's saved.
+    expect(plannedServices.db).toMatchObject({ scheme: "postgres" });
+  });
+
+  it("should use the scheme a plugin plans for a process on the host", async () => {
+    workspace = await createWorkspace({
+      proxy: { enabled: true },
+      plugin: { plan: () => ({ run: { kind: "process", command: "serve" }, scheme: "redis" }) },
+      services: { cache: { type: "box", path: ".", port: 6379 }, api: { ...api, dependsOn: ["cache"] } },
+    });
+
+    const { plannedServices } = await workspace.up();
+
+    const { env } = workspace.processes.api;
+    expect(env).toMatchObject({ LO1_SERVICE_CACHE_URL: "redis://localhost:6379" });
+    expect(env).not.toHaveProperty("LO1_SERVICE_CACHE_PROXY_URL");
+    expect(plannedServices.cache).toMatchObject({ kind: "process", scheme: "redis" });
+  });
+
   it("should not warn that names clash over a proxy URL that a service doesn't have", async () => {
     const cache = { type: "service", path: ".", command: "serve", port: 6379, scheme: "redis" };
     workspace = await createWorkspace({

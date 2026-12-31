@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test";
-import type { WorkspaceConfig } from "@lo1/sdk";
+import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
+import type { PlannedServices } from "../../src/discovery/ports";
 import { generateCaddyfile } from "../../src/proxy/caddyfile";
 
 function makeConfig(
@@ -284,5 +285,22 @@ describe("generateCaddyfile, for a service that a plugin planned", () => {
 
     expect(content).toContain("reverse_proxy db:5432");
     expect(domains).toEqual(["db.shop.local"]);
+  });
+
+  it("should leave out a service whose plugin says it isn't HTTP, unless lo1.yaml says it is", () => {
+    const main = { container: "db", port: 5432, hostPort: 5432 };
+    const planned: PlannedServices = {
+      db: { kind: "containers", containers: ["db"], ports: { main }, scheme: "postgres" },
+    };
+    const db: ServiceConfig = { type: "postgres", path: ".", mode: "dev", dependsOn: [], initTask: false };
+    const generate = (scheme?: string) =>
+      generateCaddyfile(
+        { version: "1", name: "shop", services: { db: { ...db, scheme } } },
+        planned,
+      );
+
+    expect(generate().domains).toEqual([]);
+    expect(generate().content).not.toContain("db:5432");
+    expect(generate("http").content).toContain("reverse_proxy db:5432");
   });
 });

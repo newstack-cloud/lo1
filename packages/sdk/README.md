@@ -34,16 +34,15 @@ const createPlugin: PluginFactory<Settings> = () => ({
       },
       ports: { main: { port: 6379, hostPort: service.hostPort } },
     },
-    outputs: (from) => {
-      const { host, port } = from.address();
-      return { url: `redis://${host}:${port}` };
-    },
+    scheme: "redis",
   }),
 
   async prepare({ config, step, exec, resolve }) {
     for (const [key, value] of Object.entries(config.keys ?? {})) {
       await step(`set ${key}`, async () => {
-        await exec("main", ["redis-cli", "set", key, resolve(value, "main")]);
+        const text = resolve(value, "main");
+        // It has no value when it refers to a service that's switched off.
+        if (text !== undefined) await exec("main", ["redis-cli", "set", key, text]);
       });
     }
   },

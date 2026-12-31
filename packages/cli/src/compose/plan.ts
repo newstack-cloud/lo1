@@ -4,13 +4,15 @@ import type { ContainerDef, ContainerPort, ContainerRun, Mount, ServicePlan } fr
 /** Each planned service's plan, by service name. */
 export type ServicePlans = Map<string, ServicePlan>;
 
-type ComposeMount = {
-  type: "bind" | "volume";
-  source: string;
-  target: string;
-  read_only?: boolean;
-  bind?: { create_host_path: boolean };
-};
+type ComposeMount =
+  | {
+      type: "bind" | "volume";
+      source: string;
+      target: string;
+      read_only?: boolean;
+      bind?: { create_host_path: boolean };
+    }
+  | { type: "tmpfs"; target: string };
 
 export type PlannedComposeService = Omit<ContainerDef, "mounts"> & {
   ports?: string[];
@@ -115,12 +117,18 @@ function publishPort(planned: ContainerPort): string {
   return `${hostPort}:${port}`;
 }
 
-/** A plugin can also set the field it doesn't use to `undefined`. */
+// A plugin can also set the fields that its kind of mount doesn't use to `undefined`.
 function isVolumeMount(mount: Mount): mount is Extract<Mount, { volume: string }> {
   return "volume" in mount && mount.volume !== undefined;
 }
 
+function isInMemoryMount(mount: Mount): mount is Extract<Mount, { inMemory: true }> {
+  return "inMemory" in mount && mount.inMemory !== undefined;
+}
+
 function toComposeMount(service: string, mount: Mount): ComposeMount {
+  if (isInMemoryMount(mount)) return { type: "tmpfs", target: mount.target };
+
   if (isVolumeMount(mount)) {
     return { type: "volume", source: volumeName(service, mount.volume), target: mount.target };
   }

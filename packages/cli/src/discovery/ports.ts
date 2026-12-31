@@ -1,4 +1,4 @@
-import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
+import type { ServiceConfig, ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { containerName, withHostPort, type ServicePlans } from "../compose/plan";
 
 /** A port that a container publishes. `container` is its name in Compose. */
@@ -12,21 +12,24 @@ export type PublishedPort = {
  * What later commands need to know about a plugin's plan without calling the plugin. It's
  * saved in the state file, so it can't hold outputs, which may have passwords in them.
  */
-export type PlannedService =
+export type PlannedService = PlannedRun & {
+  /** What the plugin says the service's URL starts with. */
+  scheme?: string;
+  /** Whether the plugin sets its own `url`, so that lo1's isn't used even without a plan. */
+  setsUrl?: boolean;
+};
+
+type PlannedRun =
   | {
       kind: "process";
       /** The `port` in `lo1.yaml`, which the process listens on. */
       port?: number;
-      /** Whether the plugin sets its own `url`, so that lo1's isn't used even without a plan. */
-      setsUrl?: boolean;
     }
   | {
       kind: "containers";
       /** Every container's name in Compose, in order, whether or not it publishes a port. */
       containers: string[];
       ports: Record<string, PublishedPort>;
-      /** Whether the plugin sets its own `url`, so that lo1's isn't used even without a plan. */
-      setsUrl?: boolean;
     };
 
 /** The services that plugins planned, by name. */
@@ -74,22 +77,24 @@ export function toPlannedServices(
   services: WorkspaceConfig["services"],
 ): PlannedServices {
   return Object.fromEntries(
-    [...plans].map(([name, { run }]) => {
-      if (run.kind === "process") {
-        const { port } = services[name];
-        return [name, { kind: "process", ...(port !== undefined && { port }) }];
-      }
-
-      const ports = Object.entries(run.ports ?? {}).map(([key, planned]) => {
-        const container = containerName(name, planned.container ?? "main");
-        return [key, { container, ...withHostPort(planned) }];
-      });
-      const containers = Object.keys(run.containers)
-        .map((key) => containerName(name, key))
-        .sort();
-      return [name, { kind: "containers", containers, ports: Object.fromEntries(ports) }];
-    }),
+    [...plans].map(([name, { run, scheme }]) => [
+      name,
+      { ...toPlannedRun(name, run, services[name]), ...(scheme && { scheme }) },
+    ]),
   );
+}
+
+function toPlannedRun(name: string, run: ServicePlan["run"], { port }: ServiceConfig): PlannedRun {
+  if (run.kind === "process") return { kind: "process", ...(port !== undefined && { port }) };
+
+  const ports = Object.entries(run.ports ?? {}).map(([key, planned]) => {
+    const container = containerName(name, planned.container ?? "main");
+    return [key, { container, ...withHostPort(planned) }];
+  });
+  const containers = Object.keys(run.containers)
+    .map((key) => containerName(name, key))
+    .sort();
+  return { kind: "containers", containers, ports: Object.fromEntries(ports) };
 }
 
 /** What a plugin planned for a service, if one did. */
@@ -125,7 +130,7 @@ export function serviceAddress(
   if (mode === "skip") return undefined;
 
   const plan = findPlannedService(planned, name);
-  const scheme = service.scheme ?? "http";
+  const scheme = service.scheme ?? plan?.scheme ?? "http";
   if (plan?.kind === "containers") {
     return Object.hasOwn(plan.ports, "main") ? { ...plan.ports.main, mode, scheme } : undefined;
   }
