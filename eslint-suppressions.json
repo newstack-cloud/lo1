@@ -21,9 +21,6 @@
     }
   },
   "packages/cli/src/discovery/registry.ts": {
-    "max-depth": {
-      "count": 1
-    },
     "max-params": {
       "count": 1
     }

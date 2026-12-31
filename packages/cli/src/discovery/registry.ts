@@ -129,6 +129,20 @@ export function discoveryKey(service: string, output: string): string {
 
 type ProblemHandler = NonNullable<VariableHandlers["onProblem"]>;
 
+/** Adds a plugin's outputs for one service, over any that lo1 sets itself. */
+function addServiceOutputs(
+  env: Record<string, string>,
+  name: string,
+  registry: EndpointRegistry,
+  consumerMode: Consumer,
+): void {
+  for (const [output, value] of Object.entries(pluginOutputs(registry, name, consumerMode))) {
+    // A plugin can say that its `url` or `port` has no value, and then lo1's is wrong too.
+    if (value === undefined) delete env[discoveryKey(name, output)];
+    else env[discoveryKey(name, output)] = value;
+  }
+}
+
 /**
  * Adds plugins' outputs for the services in `dependsOn` only, since they can hold passwords.
  * Removes lo1's own URL for any service whose plugin sets one, since lo1's would be wrong.
@@ -146,11 +160,7 @@ function addPluginOutputs(
     if (setsOwnUrl(registry, name, consumerMode)) delete env[discoveryKey(name, "url")];
     if (!dependsOn.includes(name)) continue;
     try {
-      for (const [output, value] of Object.entries(pluginOutputs(registry, name, consumerMode))) {
-        // A plugin can say that its `url` or `port` has no value, and then lo1's is wrong too.
-        if (value === undefined) delete env[discoveryKey(name, output)];
-        else env[discoveryKey(name, output)] = value;
-      }
+      addServiceOutputs(env, name, registry, consumerMode);
     } catch (err) {
       // Without a plan, what the plugin sets for dependents is missing too.
       const missing = registry.plans.has(name) ? `${discoveryKey(name, "*")} ` : "";
