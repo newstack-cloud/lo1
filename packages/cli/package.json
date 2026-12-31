@@ -26,16 +26,16 @@
   },
   "dependencies": {
     "@lo1/sdk": "workspace:*",
-    "commander": "^13.0.0",
+    "commander": "^13.1.0",
     "debug": "^4.4.3",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^4.3.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "@types/debug": "^4.1.12",
-    "@types/js-yaml": "^4.0.0",
-    "@types/node": "^25"
+    "@types/debug": "^4.1.13",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^25.9.13"
   },
   "engines": {
     "node": ">=24"
