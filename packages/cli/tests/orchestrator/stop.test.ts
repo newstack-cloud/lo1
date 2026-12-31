@@ -28,6 +28,9 @@ const sampleState: WorkspaceState = {
   },
 };
 
+/** Higher than any system gives a process. */
+const EXITED_PID = 99_999_999;
+
 function makeDeps(overrides: Partial<StopDeps> = {}): StopDeps {
   return {
     loadConfig: mock(() =>
@@ -745,6 +748,50 @@ describe("stopWorkspace", () => {
     expect(callArgs.fileArgs).toEqual([".lo1/docker-compose.yml"]);
   });
 
+  it.each([
+    [true, "Removing infrastructure (volumes + orphans)"],
+    [false, "Stopping infrastructure"],
+  ])("should pass clean: %p to compose down, and say what it removes", async (clean, phase) => {
+    const deps = makeDeps();
+    const events: OrchestratorEvent[] = [];
+
+    await stopWorkspace(
+      { workspaceDir: "/workspace", clean, onEvent: (event) => events.push(event) },
+      deps,
+    );
+
+    expect(deps.composeDown).toHaveBeenCalledWith(expect.objectContaining({ clean }));
+    expect(events).toContainEqual({ kind: "phase", phase });
+  });
+
+  it("should run the preStop hook of a process that it holds no handle for", async () => {
+    const deps = makeDeps({
+      loadConfig: async () => ({
+        version: "1" as const,
+        name: "my-platform",
+        services: {
+          web: {
+            type: "service",
+            path: "./web",
+            port: 3000,
+            mode: "dev" as const,
+            dependsOn: [],
+            initTask: false,
+            hooks: { preStop: "./drain.sh" },
+          },
+        },
+      }),
+      readState: async () => ({
+        ...sampleState,
+        services: { web: { runner: "process" as const, pid: EXITED_PID } },
+      }),
+    });
+
+    await stopWorkspace({ workspaceDir: "/workspace", handles: [] }, deps);
+
+    expect(deps.executeHook).toHaveBeenCalledWith("web:preStop", "./drain.sh", expect.anything());
+  });
+
   it("should remove the workspace network after compose down", async () => {
     const deps = makeDeps();
 
@@ -793,8 +840,6 @@ describe("stopWorkspace", () => {
 });
 
 describe("stopHostProcesses", () => {
-  const EXITED_PID = 99_999_999;
-
   /** Records api with `pid`, runs `stop` as api's own stop, and gives what's recorded after. */
   async function recordedAfterStopping(
     pid: number,
