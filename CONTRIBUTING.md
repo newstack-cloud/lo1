@@ -34,6 +34,9 @@ bun run typecheck
 # Lint
 bun run lint
 
+# After fixing a case listed in eslint-suppressions.json, take it off the list
+bun run lint --prune-suppressions
+
 # Format
 bun run format
 

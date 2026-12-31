@@ -39,7 +39,11 @@ Commands are in [CONTRIBUTING.md](CONTRIBUTING.md); all run from the root across
   leaves it running until `npm run test:db:down`.
 - **Lint and types:** `bun run lint` (ESLint on `packages/` and `plugins/`),
   `bun run format:check` (Prettier on package `src` only), `bun run typecheck` (tests aren't
-  type-checked).
+  type-checked). Lint also limits functions in `src` to complexity 15, 3 levels of nesting,
+  50 lines (not counting blank lines and comments) and 5 parameters.
+  `eslint-suppressions.json` lists the older cases over those limits: don't add new ones, and
+  after fixing one, run `bun run lint --prune-suppressions`. It only counts cases per file and
+  rule, so lint won't notice a listed function getting worse. When a file moves, move its entry.
 - **Gates:**
   - With `git config core.hooksPath .githooks`, pre-commit runs lint and `format:check` when
     staged changes touch `packages/` or `plugins/`, and commit-msg runs commitlint.
