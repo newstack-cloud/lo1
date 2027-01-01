@@ -61,10 +61,10 @@ describe("what the Postgres plugin runs", () => {
     ]);
   });
 
-  it("should be healthy only once its database can be used over the network", async () => {
+  it("should be healthy only once Postgres answers a query over the network", async () => {
     const { main } = await plan({ settings: { user: "app" } });
 
-    const query = ["psql", "-h", "127.0.0.1", "-U", "app", "-d", "shop", "-c", "SELECT 1"];
+    const query = ["psql", "-h", "127.0.0.1", "-U", "app", "-d", "postgres", "-c", "SELECT 1"];
     expect(main.healthcheck?.test).toEqual(["CMD", ...query]);
   });
 
@@ -81,17 +81,26 @@ describe("what the Postgres plugin runs", () => {
   });
 });
 
-describe("the database that the Postgres plugin creates", () => {
+describe("the database for a workspace that doesn't list any", () => {
   it.each([
     ["shop", "shop"],
     ["my-shop_2", "my-shop_2"],
     ["My Shop/é", "My_Shop__"],
     ["a".repeat(70), "a".repeat(63)],
   ])("should name the database of workspace %p %p", async (name, database) => {
-    const { main, outputs } = await plan({ workspace: { name, dir: "/work" } });
+    const { outputs } = await plan({ workspace: { name, dir: "/work" } });
 
-    expect(main.environment?.POSTGRES_DB).toBe(database);
     expect(outputs?.(viewFrom("localhost", 5432)).database).toBe(database);
+  });
+
+  it("should refuse a workspace with the name of Postgres's own database", async () => {
+    const workspace = { name: "template0", dir: "/work" };
+
+    await expect(plan({ workspace })).rejects.toThrow(
+      'Postgres has a database of its own called "template0", like this workspace. ' +
+        "Set databases to choose another name",
+    );
+    await expect(plan({ workspace, settings: { databases: ["shop"] } })).resolves.toBeDefined();
   });
 });
 
@@ -106,6 +115,7 @@ describe("what the Postgres plugin gives to other services", () => {
       user: "postgres",
       password: "postgres",
       database: "shop",
+      "urls.shop": "postgresql://postgres:postgres@localhost:54329/shop",
     });
     expect(outputs?.(viewFrom("db", 5432))).toMatchObject({
       url: "postgresql://postgres:postgres@db:5432/shop",
@@ -115,7 +125,30 @@ describe("what the Postgres plugin gives to other services", () => {
     expect(main.environment).toMatchObject({
       POSTGRES_USER: "postgres",
       POSTGRES_PASSWORD: "postgres",
+      POSTGRES_DB: "postgres",
     });
+  });
+
+  it("should give the same when one database is listed as when none is", async () => {
+    const listed = await plan({ settings: { databases: ["shop"] } });
+    const unlisted = await plan();
+    const from = viewFrom("db", 5432);
+
+    expect(listed.outputs?.(from)).toEqual(unlisted.outputs!(from));
+    expect(listed.dependentEnv?.(from)).toEqual(unlisted.dependentEnv!(from));
+  });
+
+  it("should only give a URL for each database when there are several", async () => {
+    const { outputs, dependentEnv } = await plan({ settings: { databases: ["shop", "audit"] } });
+    const from = viewFrom("db", 5432);
+
+    expect(outputs?.(from)).toMatchObject({
+      url: undefined,
+      database: undefined,
+      "urls.shop": "postgresql://postgres:postgres@db:5432/shop",
+      "urls.audit": "postgresql://postgres:postgres@db:5432/audit",
+    });
+    expect(dependentEnv?.(from)).toEqual({ DATABASE_URL: undefined });
   });
 
   it("should use the user and password from the settings, escaped in the URL", async () => {
