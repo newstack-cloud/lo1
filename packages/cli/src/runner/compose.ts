@@ -4,7 +4,7 @@ import type { EventEmitter } from "node:events";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createLineBuffer } from "../output/line-buffer";
+import { followLines } from "../output/line-buffer";
 import { createLog } from "../debug";
 import { Lo1Error } from "../errors";
 
@@ -61,8 +61,20 @@ export type ComposeLogLine = {
   text: string;
 };
 
+export type ComposeLogsOptions = ComposeExecOptions & {
+  /** Leave out lines from before this. */
+  since?: Date;
+};
+
 export type ComposeLogsHandle = {
   kill: () => void;
+  /** Resolves once nothing is left to follow, or it was killed. */
+  ended: Promise<void>;
+  /**
+   * Passes on any lines that following the logs hasn't reached yet. For when a container has
+   * failed and lo1 is about to exit. It stops early if `signal` is aborted.
+   */
+  catchUp: (signal?: AbortSignal) => Promise<void>;
 };
 
 /** Minimal subset of ChildProcess used by compose runners. */
@@ -162,45 +174,123 @@ export async function composeUp(
   });
 }
 
+/**
+ * Follows the logs of services' containers, from when each container was created. It carries on
+ * when one is recreated. Compose ends it once they have all stopped, but may not if one had
+ * already stopped before this began.
+ */
 export function composeLogs(
-  options: ComposeExecOptions,
+  options: ComposeLogsOptions,
   onLog: (line: ComposeLogLine) => void,
   spawnFn: ComposeSpawnFn = spawn,
 ): ComposeLogsHandle {
-  const args = [...buildBaseArgs(options), "logs", "-f", "--no-color", "--since", "0s"];
-  if (options.services?.length) {
-    args.push(...options.services);
-  }
-  const child = spawnFn("docker", args, {
-    cwd: options.cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const passOn = createLogMerger(onLog);
+  const follower = spawnLogs({ ...options, follow: true }, passOn(), spawnFn);
 
-  const parseLine = (raw: string, stream: "stdout" | "stderr") => {
-    // Docker Compose log format: "service-name-N  | log content"
-    const match = raw.match(/^(\S+)\s+\|\s?(.*)/);
-    if (match) {
-      const service = match[1].replace(/-\d+$/, "");
-      onLog({ service, stream, text: match[2] });
-    }
+  return {
+    kill: () => follower.kill("SIGTERM"),
+    ended: untilClosed(follower),
+    catchUp: async (signal) => {
+      const reader = spawnLogs({ ...options, signal }, passOn(), spawnFn);
+      const timer = setTimeout(() => reader.kill("SIGTERM"), CATCH_UP_TIMEOUT_MS);
+      await untilClosed(reader);
+      clearTimeout(timer);
+    },
   };
+}
 
-  const stdoutBuffer = createLineBuffer((line) => parseLine(line, "stdout"));
-  child.stdout?.on("data", (chunk: Buffer) => stdoutBuffer(chunk.toString()));
+const CATCH_UP_TIMEOUT_MS = 5000;
 
-  const stderrBuffer = createLineBuffer((line) => parseLine(line, "stderr"));
-  child.stderr?.on("data", (chunk: Buffer) => stderrBuffer(chunk.toString()));
+/** Waits until a child has ended and all its output was read, or it couldn't be run. */
+function untilClosed(child: SpawnedChild): Promise<void> {
+  return new Promise((resolve) => {
+    child.on("close", () => resolve());
+    child.on("error", () => resolve());
+  });
+}
 
-  if (options.signal) {
-    const onAbort = () => child.kill("SIGTERM");
-    if (options.signal.aborted) {
-      child.kill("SIGTERM");
-    } else {
-      options.signal.addEventListener("abort", onAbort, { once: true });
+/**
+ * Starts containers, then follows their logs. If that fails, such as when one that another
+ * depends on exits, what they printed since comes before the error.
+ */
+export async function startWithLogs(
+  start: () => Promise<void>,
+  follow: (since?: Date) => ComposeLogsHandle,
+  signal?: AbortSignal,
+): Promise<ComposeLogsHandle> {
+  const startedAt = new Date();
+  try {
+    await start();
+  } catch (err) {
+    if (!signal?.aborted) {
+      // A restart that fails can leave the old container, whose output has been shown.
+      const logs = follow(startedAt);
+      await logs.catchUp(signal);
+      logs.kill();
     }
+    throw err;
+  }
+  return follow();
+}
+
+/** Waits for containers. If one fails, the rest of what they printed comes before the error. */
+export async function waitWithLogs(
+  waiting: Promise<void>,
+  logs: ComposeLogsHandle,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await waiting;
+  } catch (err) {
+    if (!signal?.aborted) await logs.catchUp(signal);
+    throw err;
+  }
+}
+
+type RawLogLine = { container: string; stream: "stdout" | "stderr"; text: string };
+
+/**
+ * Gives a handler for each reader of the same logs. A container's lines come in the same order
+ * to each, so a line is only passed on by the first reader to reach it.
+ */
+function createLogMerger(onLog: (line: ComposeLogLine) => void) {
+  const passedOn = new Map<string, number>();
+  return () => {
+    const read = new Map<string, number>();
+    return ({ container, stream, text }: RawLogLine) => {
+      const key = `${stream} ${container}`;
+      const position = (read.get(key) ?? 0) + 1;
+      read.set(key, position);
+      if (position <= (passedOn.get(key) ?? 0)) return;
+      passedOn.set(key, position);
+      onLog({ service: container.replace(/-\d+$/, ""), stream, text });
+    };
+  };
+}
+
+function spawnLogs(
+  { follow, since, signal, ...options }: ComposeLogsOptions & { follow?: boolean },
+  onLine: (line: RawLogLine) => void,
+  spawnFn: ComposeSpawnFn,
+): SpawnedChild {
+  const args = [...buildBaseArgs(options), "logs", "--no-color"];
+  if (follow) args.push("-f");
+  if (since) args.push("--since", since.toISOString());
+  args.push(...(options.services ?? []));
+  const child = spawnFn("docker", args, { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] });
+
+  for (const stream of ["stdout", "stderr"] as const) {
+    const output = child[stream];
+    if (!output) continue;
+    followLines(output, (line) => {
+      // Docker Compose log format: "service-name-N  | log content"
+      const match = line.match(/^(\S+)\s+\|\s?(.*)/);
+      if (match) onLine({ container: match[1], stream, text: match[2] });
+    });
   }
 
-  return { kill: () => child.kill("SIGTERM") };
+  killOnAbort(child, signal);
+  return child;
 }
 
 export type ComposeWaitOptions = {
@@ -282,14 +372,22 @@ function describeWait(
     return undefined;
   }
 
-  // "created", "restarting", "paused", "removing" or "dead".
-  if (status.State !== "running") return status.State;
+  // "created", "restarting", "paused", "removing" or "dead", or about to be "exited".
+  if (!isRunning(status)) return status.State;
 
   if (status.Health === "unhealthy") {
     throw new ComposeExecError(`Service "${service}" is unhealthy`);
   }
   if (status.Health === "starting") return "health: starting";
   return waitForExit.includes(service) ? "waiting to exit" : undefined;
+}
+
+/**
+ * For a moment after a container exits, Docker can still call it running, though it already has
+ * an exit code and no health.
+ */
+function isRunning({ State, ExitCode }: ComposeServiceStatus): boolean {
+  return State === "running" && !ExitCode;
 }
 
 /** Stops services' containers without removing them. Does nothing for those already stopped. */

@@ -57,7 +57,7 @@ function makeDeps(overrides: Partial<StartServiceDeps> = {}): StartServiceDeps {
     waitForReady: mock(() => Promise.resolve()),
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
-    composeLogs: mock(() => ({ kill: mock(() => {}) })),
+    composeLogs: mock(() => ({ kill: mock(() => {}), catchUp: mock(async () => {}), ended: Promise.resolve() })),
     composeStop: mock(() => Promise.resolve()),
     findComposeHelpers: mock(() => Promise.resolve([] as string[])),
     ...overrides,
@@ -193,13 +193,92 @@ describe("startService", () => {
     const kill = mock(() => {});
     const config = makeConfig({ api: { mode: "container", containerImage: "api:1" } });
     const deps = makeDeps({
-      composeLogs: mock(() => ({ kill })),
+      composeLogs: mock(() => ({ kill, catchUp: async () => {}, ended: Promise.resolve() })),
       composeWait: mock(() => Promise.reject(new Error("unhealthy"))),
     });
     const options = makeOptions({ serviceConfig: config.services.api, config });
 
     await expect(startService(options, deps)).rejects.toThrow("unhealthy");
     expect(kill).toHaveBeenCalled();
+  });
+
+  it("should show the rest of a failed container's logs before reporting the failure", async () => {
+    const order: string[] = [];
+    const config = makeConfig({ api: { mode: "container", containerImage: "api:1" } });
+    const catchUp = async () => {
+      await Bun.sleep(5);
+      order.push("logs");
+    };
+    const deps = makeDeps({
+      composeLogs: mock(() => ({ kill: () => {}, catchUp, ended: Promise.resolve() })),
+      composeWait: mock(() => Promise.reject(new Error("exited with code 1"))),
+    });
+
+    try {
+      await startService(makeOptions({ serviceConfig: config.services.api, config }), deps);
+    } catch (err) {
+      order.push((err as Error).message);
+    }
+
+    expect(order).toEqual(["logs", "exited with code 1"]);
+  });
+
+  it("should show a container's logs when Compose fails to start the service", async () => {
+    const catchUp = mock(async () => {});
+    const config = makeConfig({ api: { mode: "container", containerImage: "api:1" } });
+    const deps = makeDeps({
+      composeLogs: mock(() => ({ kill: () => {}, catchUp, ended: Promise.resolve() })),
+      composeUp: mock(() => Promise.reject(new Error("dependency failed"))),
+    });
+    const { signal } = new AbortController();
+    const options = makeOptions({ serviceConfig: config.services.api, config, signal });
+
+    await expect(startService(options, deps)).rejects.toThrow("dependency failed");
+
+    expect(catchUp).toHaveBeenCalledWith(signal);
+  });
+
+  it("should show the logs of a service's helpers when Compose fails to start it", async () => {
+    const config = makeConfig({ api: { mode: "container", compose: "./docker-compose.yml" } });
+    const deps = makeDeps({
+      findComposeHelpers: mock(async () => ["db"]),
+      composeUp: mock(() => Promise.reject(new Error("dependency failed"))),
+    });
+    const options = makeOptions({ serviceConfig: config.services.api, config });
+
+    await expect(startService(options, deps)).rejects.toThrow("dependency failed");
+
+    const [logged] = (deps.composeLogs as ReturnType<typeof mock>).mock.calls[0];
+    expect(logged.services).toEqual(["api", "db"]);
+    expect(logged.since).toBeInstanceOf(Date);
+  });
+
+  it("should only follow a service's own logs, not its helpers', once it has started", async () => {
+    const config = makeConfig({ api: { mode: "container", compose: "./docker-compose.yml" } });
+    const deps = makeDeps({ findComposeHelpers: mock(async () => ["db"]) });
+
+    await startService(makeOptions({ serviceConfig: config.services.api, config }), deps);
+
+    const [logged] = (deps.composeLogs as ReturnType<typeof mock>).mock.calls[0];
+    expect(logged.services).toEqual(["api"]);
+  });
+
+  it("should not wait for logs when Ctrl+C is what stopped a container from starting", async () => {
+    const catchUp = mock(async () => {});
+    const controller = new AbortController();
+    const config = makeConfig({ api: { mode: "container", containerImage: "api:1" } });
+    const deps = makeDeps({
+      composeLogs: mock(() => ({ kill: () => {}, catchUp, ended: Promise.resolve() })),
+      composeWait: mock(async () => {
+        controller.abort();
+        throw new Error("compose wait aborted");
+      }),
+    });
+    const options = { serviceConfig: config.services.api, config, signal: controller.signal };
+
+    await expect(startService(makeOptions(options), deps)).rejects.toThrow("aborted");
+
+    expect(catchUp).not.toHaveBeenCalled();
   });
 
   it("should throw when a compose service has no compose project", async () => {

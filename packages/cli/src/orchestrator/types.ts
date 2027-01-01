@@ -13,6 +13,7 @@ import type {
   ComposeServiceStatus,
   ComposeLogLine,
   ComposeLogsHandle,
+  ComposeLogsOptions,
 } from "../runner/compose";
 import type { ContainerExecOptions } from "../runner/exec";
 import type { ComposeContext, ServiceHandle, StartServiceOptions } from "./service";
@@ -66,7 +67,7 @@ export type OrchestratorDeps = {
   composeUp: (options: ComposeExecOptions) => Promise<void>;
   composeWait: (options: ComposeWaitOptions) => Promise<void>;
   composeLogs: (
-    options: ComposeExecOptions,
+    options: ComposeLogsOptions,
     onLog: (line: ComposeLogLine) => void,
   ) => ComposeLogsHandle;
   discoverExtraComposeServices: (path: string, workspaceDir?: string) => Promise<string[]>;

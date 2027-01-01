@@ -13,6 +13,9 @@ import {
   composeUp as defaultComposeUp,
   composeWait as defaultComposeWait,
   composeLogs as defaultComposeLogs,
+  startWithLogs,
+  waitWithLogs,
+  type ComposeLogsHandle,
   composeStop as defaultComposeStop,
   ComposeExecError,
 } from "../runner/compose";
@@ -379,22 +382,14 @@ async function startWithCompose(
 
   const services = composeServiceNames(options);
   const stopContainers = () => deps.composeStop({ ...compose, services });
+  let logs: ComposeLogsHandle;
   try {
-    await composeUpWithHelpers(options, compose, deps);
+    logs = await startContainers(options, compose, deps);
   } catch (err) {
     // Compose can have started some of them before it failed or was interrupted.
     if (options.recreate && serviceConfig.initTask) await stopContainers().catch(() => {});
     throw describeComposeFailure(serviceName, err);
   }
-
-  const logs = deps.composeLogs({ ...compose, services }, (line) =>
-    options.onOutput?.({
-      service: line.service,
-      stream: line.stream,
-      text: line.text,
-      timestamp: new Date(),
-    }),
-  );
 
   return {
     handle: {
@@ -405,14 +400,16 @@ async function startWithCompose(
       stop: async () => logs.kill(),
       releaseLogs: () => logs.kill(),
     },
-    waitForContainers: () =>
-      deps.composeWait({
+    waitForContainers: () => {
+      const waiting = deps.composeWait({
         ...compose,
         services,
         signal,
         waitForExit: serviceConfig.initTask ? [serviceName] : [],
         mustKeepRunning: longRunningContainers(options),
-      }),
+      });
+      return waitWithLogs(waiting, logs, signal);
+    },
     stopContainers,
   };
 }
@@ -425,6 +422,29 @@ function describeComposeFailure(serviceName: string, err: unknown): unknown {
   return new ComposeExecError(reason ? `${message}: ${reason}` : message, err.stderr);
 }
 
+/** Follows only the service's own logs, unless it can't start: a helper can be the reason. */
+async function startContainers(
+  options: StartServiceOptions,
+  compose: ComposeContext,
+  deps: StartServiceDeps,
+): Promise<ComposeLogsHandle> {
+  const { config, workspaceDir, serviceName, signal } = options;
+  const services = composeServiceNames(options);
+  const helpers = await deps.findComposeHelpers(config, workspaceDir, serviceName);
+
+  const start = () => composeUpWithHelpers(options, compose, helpers, deps);
+  const follow = (failedSince?: Date) =>
+    deps.composeLogs(
+      {
+        ...compose,
+        services: failedSince ? [...services, ...helpers] : services,
+        since: failedSince,
+      },
+      (line) => options.onOutput?.({ ...line, timestamp: new Date() }),
+    );
+  return startWithLogs(start, follow, signal);
+}
+
 /**
  * Brings up a compose-run service with --no-deps, which keeps compose from
  * also starting whatever its depends_on names and so re-running lo1 services
@@ -434,11 +454,11 @@ function describeComposeFailure(serviceName: string, err: unknown): unknown {
 async function composeUpWithHelpers(
   options: StartServiceOptions,
   compose: ComposeContext,
+  helpers: string[],
   deps: StartServiceDeps,
 ): Promise<void> {
-  const { serviceName, signal } = options;
+  const { signal } = options;
   const services = composeServiceNames(options);
-  const helpers = await deps.findComposeHelpers(options.config, options.workspaceDir, serviceName);
 
   if (options.recreate && helpers.length > 0) {
     // A restart replaces the service's container, not its helpers'.

@@ -19,7 +19,14 @@ import {
 import type { ServicePlans } from "../compose/plan";
 import { generateCaddyfile, writeCaddyfile, type CaddyfileResult } from "../proxy/caddyfile";
 import { generateHostsBlock, applyHosts } from "../hosts/index";
-import { checkComposeYaml, composeUp, composeWait, composeLogs } from "../runner/compose";
+import {
+  checkComposeYaml,
+  composeUp,
+  composeWait,
+  composeLogs,
+  startWithLogs,
+  waitWithLogs,
+} from "../runner/compose";
 import { loadPlugins } from "../plugin/loader";
 import { executeHook } from "../hooks/executor";
 import { initLogDir } from "../logs/writer";
@@ -368,13 +375,16 @@ async function startInfrastructure(
 
   emit({ kind: "phase", phase: "Starting infrastructure" });
   const composeOptions = { ...compose, services, signal, onOutput: createInfraOutput(emit) };
-  await deps.composeUp(composeOptions);
-  const logsHandle = deps.composeLogs(composeOptions, ({ service, stream, text }) =>
-    emit({ kind: "output", line: { service, stream, text, timestamp: new Date() } }),
-  );
+  const followLogs = (since?: Date) =>
+    deps.composeLogs({ ...composeOptions, since }, ({ service, stream, text }) =>
+      emit({ kind: "output", line: { service, stream, text, timestamp: new Date() } }),
+    );
+  const start = () => deps.composeUp(composeOptions);
+  const logsHandle = await startWithLogs(start, followLogs, signal);
 
   try {
-    await deps.composeWait({ ...compose, services, signal, waitForExit: infraInitTasks });
+    const waiting = deps.composeWait({ ...compose, services, signal, waitForExit: infraInitTasks });
+    await waitWithLogs(waiting, logsHandle, signal);
   } catch (err) {
     logsHandle.kill();
     throw err;
