@@ -24,7 +24,7 @@ module.exports = {
     "scope-enum": [
       2,
       "always",
-      ["cli", "sdk", "ci", "repo", "deps"],
+      ["cli", "sdk", "postgres", "ci", "repo", "deps"],
     ],
   },
 };
