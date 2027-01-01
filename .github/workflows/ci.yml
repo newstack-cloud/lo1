@@ -11,6 +11,26 @@ permissions:
   contents: read
 
 jobs:
+  # Apart from `ci`, which has to pass before a merge, as Docker or an image download can fail.
+  # Renovate still waits for it, as it does for every check.
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - run: bun install --frozen-lockfile
+
+      - run: bun run test:containers
+
   ci:
     runs-on: ubuntu-latest
     steps:

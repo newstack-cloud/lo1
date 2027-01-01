@@ -36,7 +36,8 @@ Commands are in [CONTRIBUTING.md](CONTRIBUTING.md); all run from the root across
   use temp directories, and none touch docker, the hosts file or the network.
   `bun run test:coverage` is CI's check: aggregate thresholds in `scripts/check-coverage.ts`
   (77% lines, 76% functions). `examples/shop/api`'s `npm test` starts a docker Postgres and
-  leaves it running until `npm run test:db:down`.
+  leaves it running until `npm run test:db:down`. `bun run test:containers` runs the built CLI and
+  the Postgres plugin with real containers, in throwaway workspaces with the proxy off.
 - **Lint and types:** `bun run lint` (ESLint on `packages/` and `plugins/`),
   `bun run format:check` (Prettier on package `src` only), `bun run typecheck` (tests aren't
   type-checked). Lint also limits functions in `src` to complexity 15, 3 levels of nesting,
@@ -49,8 +50,8 @@ Commands are in [CONTRIBUTING.md](CONTRIBUTING.md); all run from the root across
     staged changes touch `packages/` or `plugins/`, and commit-msg runs commitlint.
   - CI (`ci.yml`) runs format, `bun audit --audit-level high --ignore GHSA-fc5q-39xc-vjpf`,
     lint, build, a stale-schema check, typecheck, `test:coverage` and SonarCloud on pull
-    requests and pushes to `main`. `codeql.yml` runs CodeQL on the same triggers and weekly;
-    `security.yml` runs actionlint on pull requests.
+    requests and pushes to `main`, with `test:containers` in a job of its own. `codeql.yml` runs
+    CodeQL on the same triggers and weekly; `security.yml` runs actionlint on pull requests.
 
 ## Running locally
 

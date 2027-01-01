@@ -101,7 +101,13 @@ bun test --coverage
 
 # Run tests for a specific package
 bun --filter @lo1/sdk test
+
+# Build, then run the plugins with real containers (needs Docker)
+bun run test:containers
 ```
+
+`bun test` never uses Docker. `test:containers` runs the built `lo1` in throwaway workspaces with
+the proxy off, and removes their containers and volumes afterwards.
 
 Coverage thresholds are enforced at the **aggregate** level (not per-file) via
 `scripts/check-coverage.ts`. Edit the `THRESHOLDS` constant to adjust.
