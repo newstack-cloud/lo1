@@ -150,6 +150,10 @@ export async function startWorkspace(
   const generated = await generateFiles(ctx, loaded);
   checkAborted(signal);
 
+  // `lo1 down --clean` removes the volumes of the project that this file names. If anything above
+  // fails, it has to keep naming the last one that ran.
+  await deps.writeComposeFile(generated.composeResult.yaml, workspaceDir);
+
   // Write state early so teardown can find the compose project on failure.
   const baseState = createBaseState(ctx, loaded, generated, runId);
   await deps.writeState({ ...baseState, ready: false }, workspaceDir);
@@ -325,14 +329,13 @@ async function cleanupStaleWorkspace(
   await deps.removeState(workspaceDir);
 }
 
-/** Writes the proxy, compose and hosts files for the new run. */
+/** Writes the files that the new run needs, apart from lo1's own Compose file. */
 async function generateFiles(
   { workspaceDir, deps, emit }: StartContext,
   { config, extraServices, registry, plannedServices, composeResult }: LoadedWorkspace,
 ): Promise<GeneratedFiles> {
   emit({ kind: "phase", phase: "Generating compose and proxy config" });
   if (getAcmeConfig(config)) await deps.writeProxyDockerfile(config, workspaceDir);
-  await deps.writeComposeFile(composeResult.yaml, workspaceDir);
   await preprocessServiceComposeFiles(config, workspaceDir, registry);
 
   const infraInitTasks = extraComposeInitTasks(config);

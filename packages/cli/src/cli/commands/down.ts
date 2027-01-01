@@ -19,9 +19,9 @@ type DownOptions = {
  * so that it doesn't bring up anything else.
  */
 export async function stopEverything({ workspaceDir, clean, onEvent }: DownOptions): Promise<void> {
-  // Every lo1 command that starts something creates this first.
+  // Every lo1 command that starts something creates this first, so there's nothing to wait for.
   if (!existsSync(join(workspaceDir, ".lo1"))) {
-    return onEvent({ kind: "phase", phase: "No running workspace found" });
+    return stopWorkspace({ workspaceDir, clean, onEvent });
   }
 
   // Another command can stop this, and remove it from the state file, before this has the lock.
@@ -41,7 +41,9 @@ export async function stopEverything({ workspaceDir, clean, onEvent }: DownOptio
   });
 
   try {
-    const wasRunning = hasWaited || lastState !== null;
+    // A cancelled `lo1 up` may not have got as far as its state, but an earlier run can have
+    // left volumes.
+    const wasRunning = lastState !== null || (hasWaited && !clean);
     if (!wasRunning || (await readState(workspaceDir))) {
       return await stopWorkspace({ workspaceDir, clean, onEvent });
     }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import { processEnvOf } from "../compose/plan";
@@ -12,8 +12,8 @@ import {
   findLeftOut,
   type EndpointRegistry,
 } from "../discovery/registry";
-import { composeDown, removeComposeNetwork } from "../runner/compose";
-import { networkId } from "../compose/generate";
+import { composeDown, removeComposeNetwork, removeComposeVolumes } from "../runner/compose";
+import { networkId, projectId, readLastProject } from "../compose/generate";
 import { isTreeAlive, stopProcessTree } from "../runner/process-tree";
 import { executeHook } from "../hooks/executor";
 import {
@@ -41,6 +41,7 @@ export type StopDeps = Pick<
 > & {
   exec?: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
   removeNetwork: (projectName: string, networkKey: string) => Promise<void>;
+  removeVolumes: (projectName: string) => Promise<string[]>;
   /** How long to wait for a plugin to say what a process's variables were. */
   planTimeoutMs: number;
 };
@@ -54,6 +55,7 @@ function createDefaultStopDeps(): StopDeps {
     removeState: defaultRemoveState,
     exec: defaultExec,
     removeNetwork: (project, key) => removeComposeNetwork(project, key),
+    removeVolumes: (project) => removeComposeVolumes(project),
     planTimeoutMs: 10_000,
   };
 }
@@ -324,6 +326,25 @@ async function removeRun(
   }
 }
 
+/** With `clean`, removes the volumes that the workspace kept when it stopped earlier. */
+async function cleanStoppedWorkspace(
+  { clean, workspaceDir = "." }: StopOptions,
+  emit: (event: OrchestratorEvent) => void,
+  { loadConfig, removeVolumes }: StopDeps,
+): Promise<void> {
+  if (!clean) return emit({ kind: "phase", phase: "No running workspace found" });
+
+  // The name in lo1.yaml can have changed since, and could now be another workspace's.
+  const project =
+    (await readLastProject(workspaceDir)) ??
+    projectId((await loadConfig(join(workspaceDir, "lo1.yaml"))).name);
+  const volumes = await removeVolumes(project);
+  const phase = volumes.length
+    ? `Removed volumes: ${volumes.join(", ")}`
+    : "Nothing is running, and there are no volumes to remove";
+  emit({ kind: "phase", phase });
+}
+
 export async function stopWorkspace(
   options: StopOptions,
   overrides: Partial<StopDeps> = {},
@@ -335,10 +356,7 @@ export async function stopWorkspace(
 
   emit({ kind: "phase", phase: "Reading workspace state" });
   const state = await deps.readState(workspaceDir);
-  if (!state && !options.handles?.length) {
-    emit({ kind: "phase", phase: "No running workspace found" });
-    return;
-  }
+  if (!state && !options.handles?.length) return cleanStoppedWorkspace(options, emit, deps);
 
   const config = await readStartedConfig(state, deps.loadConfig);
   const servicesContext = {
