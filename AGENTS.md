@@ -84,7 +84,7 @@ Running the built CLI acts on the host, not just the repo:
 ## Conventions
 
 - Commits: conventional, with the types and scopes in `commitlint.config.js` (`cli`, `sdk`,
-  `ci`, `repo`, `deps`).
+  `postgres`, `ci`, `repo`, `deps`).
 - Releases: release-please with linked versions across the two packages; merging a release
   pull request publishes them to npm through trusted publishing. Don't edit `CHANGELOG.md`
   files, versions or `.release-please-manifest.json` by hand.
