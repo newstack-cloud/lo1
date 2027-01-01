@@ -1,4 +1,4 @@
-import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, jest, mock, beforeEach, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import {
   removeComposeNetwork,
   composeWait,
   composeLogs,
+  startWithLogs,
   checkComposeYaml,
   composeDown,
   composeStop,
@@ -17,6 +18,7 @@ import {
   type ComposeExecOptions,
   type ComposeSpawnFn,
   type ComposeLogLine,
+  type ComposeLogsOptions,
 } from "../../src/runner/compose";
 
 const defaultOptions: ComposeExecOptions = {
@@ -257,12 +259,12 @@ describe("checkComposeYaml", () => {
 });
 
 describe("composeLogs", () => {
-  it("should spawn docker compose logs with follow, no-color, and since 0s", () => {
+  it("should follow the services' logs from the start, so that nothing printed early is missed", () => {
     const child = createMockChild();
     child.removeAllListeners("close");
     const spawnMock = mock<ComposeSpawnFn>(() => child);
 
-    composeLogs(defaultOptions, () => { }, spawnMock);
+    composeLogs({ ...defaultOptions, services: ["db"] }, () => { }, spawnMock);
 
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [cmd, args, opts] = spawnMock.mock.calls[0];
@@ -270,11 +272,8 @@ describe("composeLogs", () => {
     expect(args).toContain("compose");
     expect(args).toContain("-p");
     expect(args).toContain("lo1-my-platform");
-    expect(args).toContain("logs");
-    expect(args).toContain("-f");
-    expect(args).toContain("--no-color");
-    expect(args).toContain("--since");
-    expect(args).toContain("0s");
+    // `-f` before `logs` names a Compose file.
+    expect(args.slice(args.indexOf("logs"))).toEqual(["logs", "--no-color", "-f", "db"]);
     expect(opts?.cwd).toBe("/workspace");
   });
 
@@ -335,6 +334,45 @@ describe("composeLogs", () => {
     expect(child.kill).toHaveBeenCalled();
   });
 
+  it("should leave out what was printed before a given time", () => {
+    const spawnMock = mock<ComposeSpawnFn>(() => createMockChild());
+
+    composeLogs({ ...defaultOptions, since: new Date(0) }, () => { }, spawnMock);
+
+    expect(spawnMock.mock.calls[0][1].join(" ")).toEndWith("--since 1970-01-01T00:00:00.000Z");
+  });
+
+  it.each(["close", "error"])("should say that following has ended on the child's %s event", async (event) => {
+    const child = createMockChild();
+    // The mock closes by itself, which has to happen before anything listens.
+    await Bun.sleep(0);
+
+    const { ended } = composeLogs(defaultOptions, () => { }, () => child);
+    child.emit(event, new Error("ENOENT"));
+
+    expect(await ended).toBeUndefined();
+  });
+
+  it.each(["close", "error"])("should leave a child alone on Ctrl+C after its %s event", (event) => {
+    const child = createMockChild();
+    child.removeAllListeners("close");
+    const controller = new AbortController();
+
+    composeLogs({ ...defaultOptions, signal: controller.signal }, () => { }, () => child);
+    child.emit(event, new Error("ENOENT"));
+    controller.abort();
+
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it("should kill the child at once when the signal is already aborted", () => {
+    const child = createMockChild();
+
+    composeLogs({ ...defaultOptions, signal: AbortSignal.abort() }, () => { }, () => child);
+
+    expect(child.kill).toHaveBeenCalled();
+  });
+
   it("should kill child on abort signal", () => {
     const child = createMockChild();
     child.removeAllListeners("close");
@@ -345,6 +383,149 @@ describe("composeLogs", () => {
     ac.abort();
 
     expect(child.kill).toHaveBeenCalled();
+  });
+});
+
+describe("composeLogs' catchUp", () => {
+  /** Starts following, and gives the follower and what a catch-up spawns. */
+  function follow(options: Partial<ComposeLogsOptions> = {}) {
+    const children: ReturnType<typeof createSilentChild>[] = [];
+    const spawnMock = mock<ComposeSpawnFn>(() => {
+      children.push(createSilentChild());
+      return children.at(-1)!;
+    });
+    const lines: string[] = [];
+    const logs = composeLogs(
+      { ...defaultOptions, ...options },
+      ({ service, text }) => lines.push(`${service}: ${text}`),
+      spawnMock,
+    );
+    return { logs, lines, spawnMock, children };
+  }
+
+  function createSilentChild() {
+    const child = createMockChild();
+    child.removeAllListeners("close");
+    return child;
+  }
+
+  it("should pass on the lines that following missed, once each and before it resolves", async () => {
+    const { logs, lines, children } = follow();
+    children[0].stdout.emit("data", "db-1  | one\napi-1  | hello\n");
+
+    const caughtUp = logs.catchUp();
+    children[1].stdout.emit("data", "db-1  | one\ndb-1  | two\ndb-1  | two\napi-1  | hello\n");
+    children[1].emit("close", 0);
+    await caughtUp;
+    // Following gets there in the end too, and carries on.
+    children[0].stdout.emit("data", "db-1  | two\ndb-1  | two\ndb-1  | three\n");
+
+    expect(lines).toEqual(["db: one", "api: hello", "db: two", "db: two", "db: three"]);
+  });
+
+  it("should pass on a last line that has no newline", async () => {
+    const { logs, lines, children } = follow();
+
+    const caughtUp = logs.catchUp();
+    children[1].stdout.emit("data", "db-1  | the reason");
+    children[1].stdout.emit("end");
+    children[1].emit("close", 0);
+    await caughtUp;
+
+    expect(lines).toEqual(["db: the reason"]);
+  });
+
+  it("should read what there is without following it", () => {
+    const { logs, spawnMock } = follow({ services: ["db"] });
+
+    void logs.catchUp();
+
+    const [, args] = spawnMock.mock.calls[1];
+    expect(args.slice(args.indexOf("logs"))).toEqual(["logs", "--no-color", "db"]);
+  });
+
+  it("should resolve if docker can't be run", async () => {
+    const { logs, children } = follow();
+
+    const caughtUp = logs.catchUp();
+    children[1].emit("error", new Error("ENOENT"));
+
+    expect(await caughtUp).toBeUndefined();
+  });
+
+  it("should stop at once when Ctrl+C is pressed while it's reading", async () => {
+    const { logs, children } = follow();
+    const controller = new AbortController();
+
+    const caughtUp = logs.catchUp(controller.signal);
+    children[1].kill.mockImplementation(() => void children[1].emit("close", null));
+    controller.abort();
+    await caughtUp;
+
+    expect(children[1].kill).toHaveBeenCalled();
+    expect(children[0].kill).not.toHaveBeenCalled();
+  });
+
+  it("should give up on a docker that doesn't answer", async () => {
+    jest.useFakeTimers();
+    try {
+      const { logs, children } = follow();
+
+      const caughtUp = logs.catchUp();
+      children[1].kill.mockImplementation(() => void children[1].emit("close", null));
+      jest.advanceTimersByTime(5000);
+      await caughtUp;
+
+      expect(children[1].kill).toHaveBeenCalled();
+      expect(children[0].kill).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe("startWithLogs", () => {
+  function fakeLogs(order: string[]) {
+    const catchUp = mock(async (_signal?: AbortSignal) => {
+      await Bun.sleep(5);
+      order.push("logs");
+    });
+    const kill = mock(() => {});
+    const follow = mock((_since?: Date) => ({ kill, catchUp, ended: Promise.resolve() }));
+    return { follow, catchUp, kill };
+  }
+
+  it("should follow from the start once the containers have started", async () => {
+    const order: string[] = [];
+    const { follow, catchUp } = fakeLogs(order);
+
+    await startWithLogs(async () => void order.push("started"), follow);
+
+    expect(order).toEqual(["started"]);
+    expect(follow.mock.calls).toEqual([[]]);
+    expect(catchUp).not.toHaveBeenCalled();
+  });
+
+  it("should show only what was printed since the start before reporting that it failed", async () => {
+    const order: string[] = [];
+    const { follow, kill } = fakeLogs(order);
+    const before = Date.now();
+
+    const starting = startWithLogs(() => Promise.reject(new Error("dep exited")), follow);
+    await starting.catch((err: Error) => order.push(err.message));
+
+    expect(order).toEqual(["logs", "dep exited"]);
+    expect(follow.mock.calls[0][0]!.getTime()).toBeWithin(before, before + 1000);
+    expect(kill).toHaveBeenCalled();
+  });
+
+  it("should not read logs when Ctrl+C is what stopped it", async () => {
+    const { follow } = fakeLogs([]);
+
+    const starting = startWithLogs(() => Promise.reject(new Error("aborted")), follow, AbortSignal.abort());
+
+    await expect(starting).rejects.toThrow("aborted");
+    expect(follow).not.toHaveBeenCalled();
   });
 });
 
@@ -416,6 +597,18 @@ describe("composeWait", () => {
     );
 
     expect(waitExec).toHaveBeenCalled();
+  });
+
+  it("should not count a container as ready when it's running but already has an exit code", async () => {
+    const outputs = [
+      '{"Name":"lo1-db","Service":"db","State":"running","Health":"","ExitCode":1}\n',
+      '{"Name":"lo1-db","Service":"db","State":"exited","Health":"","ExitCode":1}\n',
+    ];
+    const waitExec = mock<ExecFn>(async () => ({ stdout: outputs.shift() ?? "", stderr: "" }));
+
+    const waiting = composeWait({ ...defaultOptions, services: ["db"], pollInterval: 1 }, waitExec);
+
+    await expect(waiting).rejects.toThrow('Service "db" exited with code 1');
   });
 
   it("should resolve when one-off container exits with code 0", async () => {

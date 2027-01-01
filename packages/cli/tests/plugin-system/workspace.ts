@@ -286,7 +286,7 @@ function fakeServiceDeps(
         }
         record(waitForExit.includes(service) ? "finished" : "healthy", [service]);
       }),
-    composeLogs: () => ({ kill: () => {} }),
+    composeLogs: () => ({ kill: () => {}, catchUp: async () => {}, ended: Promise.resolve() }),
     composeStop: async ({ services }) => record("compose-stop", services),
     startProcess: ({ serviceName, command, env }) => {
       record("start", [serviceName]);

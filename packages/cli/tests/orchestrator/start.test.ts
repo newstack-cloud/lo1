@@ -76,7 +76,7 @@ function makeDeps(overrides: Partial<OrchestratorDeps> = {}): OrchestratorDeps {
     checkComposeYaml: mock(() => Promise.resolve()),
     composeUp: mock(() => Promise.resolve()),
     composeWait: mock(() => Promise.resolve()),
-    composeLogs: mock(() => ({ kill: mock(() => {}) })),
+    composeLogs: mock(() => ({ kill: mock(() => {}), catchUp: mock(async () => {}), ended: Promise.resolve() })),
     discoverExtraComposeServices: mock(() => Promise.resolve([])),
     composeDown: mock(() => Promise.resolve()),
     composePs: mock(() => Promise.resolve([])),
@@ -293,21 +293,35 @@ describe("startWorkspace", () => {
   it("should stop following the infrastructure's logs when the logs handle is killed", async () => {
     const kill = mock(() => {});
 
-    const result = await startWorkspace({}, makeDeps({ composeLogs: () => ({ kill }) }));
+    const result = await startWorkspace({}, makeDeps({ composeLogs: () => ({ kill, catchUp: async () => {}, ended: Promise.resolve() }) }));
     expect(kill).not.toHaveBeenCalled();
     result.logsHandle.kill();
 
     expect(kill).toHaveBeenCalledTimes(1);
   });
 
-  it("should stop following the infrastructure's logs when it never becomes ready", async () => {
+  it("should show the rest of the infrastructure's logs and stop following them when it fails", async () => {
     const kill = mock(() => {});
+    const catchUp = mock(async () => {});
     const composeWait = () => Promise.reject(new Error("postgres is unhealthy"));
-    const deps = makeDeps({ composeLogs: () => ({ kill }), composeWait });
+    const deps = makeDeps({ composeLogs: () => ({ kill, catchUp, ended: Promise.resolve() }), composeWait });
 
     await expect(startWorkspace({}, deps)).rejects.toThrow("postgres is unhealthy");
 
+    expect(catchUp).toHaveBeenCalledTimes(1);
     expect(kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("should show the infrastructure's logs when Compose fails to start it", async () => {
+    const catchUp = mock(async () => {});
+    const composeUp = () => Promise.reject(new Error("dependency failed"));
+    const composeLogs = () => ({ kill: () => {}, catchUp, ended: Promise.resolve() });
+
+    await expect(startWorkspace({}, makeDeps({ composeLogs, composeUp }))).rejects.toThrow(
+      "dependency failed",
+    );
+
+    expect(catchUp).toHaveBeenCalledTimes(1);
   });
 
   it("should show what Compose prints while starting the infrastructure, by stream", async () => {
