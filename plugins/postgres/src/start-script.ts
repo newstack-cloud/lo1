@@ -7,7 +7,7 @@
  * fail with an obscure error, or start and then refuse connections.
  *
  * It also sets the data up again if that didn't finish last time, such as when Postgres refused
- * one of its parameters. The image would take what's there as complete, without the database.
+ * one of its parameters. The image would take what's there as complete.
  * Images from before late 2023 have no script for only setting up, so this can't tell whether
  * theirs finished, and leaves the data alone.
  */

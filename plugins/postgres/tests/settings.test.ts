@@ -13,6 +13,7 @@ describe("a Postgres service's settings", () => {
       persist: true,
       user: "postgres",
       password: "postgres",
+      extensions: [],
       parameters: {},
     });
   });
@@ -67,6 +68,32 @@ describe("a Postgres service's settings", () => {
 
   it.each(["pg_shop", "public", "none"])("should refuse the user %p", (user) => {
     expect(messagesFor({ user })).toEqual(["Postgres keeps this name for itself"]);
+  });
+
+  it("should accept a list of databases and of extensions", () => {
+    const settings = { databases: ["shop", "audit-log_2"], extensions: ["vector", "uuid-ossp"] };
+
+    expect(settingsSchema.parse(settings)).toMatchObject(settings);
+  });
+
+  it.each(["postgres", "template0", "template1"])(
+    "should refuse the database %p, which Postgres has already",
+    (name) => {
+      expect(messagesFor({ databases: [name] })).toEqual([
+        "Postgres has a database of its own with this name",
+      ]);
+    },
+  );
+
+  it.each(["", "my shop", "a.b", "a".repeat(64)])("should refuse the database name %p", (name) => {
+    expect(messagesFor({ databases: [name] })).toEqual([
+      "Expected up to 63 letters, digits, - and _",
+    ]);
+  });
+
+  it("should refuse an empty list of databases, and one with a name twice", () => {
+    expect(messagesFor({ databases: [] })).toEqual(["Expected at least one database"]);
+    expect(messagesFor({ databases: ["shop", "shop"] })).toEqual(["A database is listed twice"]);
   });
 
   it("should accept text, numbers and booleans for Postgres's own parameters", () => {

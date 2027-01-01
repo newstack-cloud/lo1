@@ -1,7 +1,10 @@
 import { z } from "zod";
 
 const DEFAULT_VERSION = "18";
-const MAX_NAME_BYTES = 63;
+/** Postgres cuts longer names. */
+export const MAX_NAME_BYTES = 63;
+/** Postgres creates these itself. `postgres` is kept for lo1's own use. */
+export const RESERVED_DATABASES = new Set(["postgres", "template0", "template1"]);
 
 const VERSION_RULE =
   'Expected a Postgres version, such as 18 or "18.1", with quotes if it has a dot';
@@ -26,6 +29,18 @@ const userSchema = lineSchema
   .refine((user) => !/^(?:pg_.*|public|none)$/.test(user), {
     error: "Postgres keeps this name for itself",
   });
+
+const databaseSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9_-]{1,63}$/, "Expected up to 63 letters, digits, - and _")
+  .refine((name) => !RESERVED_DATABASES.has(name), {
+    error: "Postgres has a database of its own with this name",
+  });
+
+const databasesSchema = z
+  .array(databaseSchema)
+  .min(1, "Expected at least one database")
+  .refine((names) => new Set(names).size === names.length, { error: "A database is listed twice" });
 
 /** Changing one of these would stop the plugin from setting up Postgres, or lo1 from reaching it. */
 const FIXED_PARAMETERS = new Set([
@@ -65,6 +80,10 @@ export const settingsSchema = z
     /** The superuser that services connect as. */
     user: userSchema.default("postgres"),
     password: lineSchema.default("postgres"),
+    /** Created if missing. Without any, there's one named after the workspace. */
+    databases: databasesSchema.optional(),
+    /** Created in each database if missing, with any that they need. */
+    extensions: z.array(lineSchema).default([]),
     /** Postgres's own settings, as in `postgresql.conf`. */
     parameters: parametersSchema.default({}),
   })
