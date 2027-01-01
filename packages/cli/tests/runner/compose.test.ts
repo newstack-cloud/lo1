@@ -525,7 +525,7 @@ describe("composeWait", () => {
         { ...defaultOptions, services: ["db"], pollInterval: 10, timeout: 50 },
         waitExec,
       ),
-    ).rejects.toThrow(/Timed out/);
+    ).rejects.toThrow("Timed out waiting for services: db (not found)");
   });
 
   it("should resolve immediately when services list is empty", async () => {
@@ -622,7 +622,7 @@ describe("composeWait", () => {
         },
         waitExec,
       ),
-    ).rejects.toThrow(/Timed out/);
+    ).rejects.toThrow("Timed out waiting for services: migrator (waiting to exit)");
   });
 
   it("should throw when waitForExit service exits with non-zero code", async () => {

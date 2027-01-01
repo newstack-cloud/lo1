@@ -46,6 +46,7 @@ export type ComposeExecOptions = {
   noDeps?: boolean;
 };
 
+/** A container as `docker compose ps --format json` prints it, with Compose's own key names. */
 export type ComposeServiceStatus = {
   Name: string;
   Service: string;
@@ -95,6 +96,17 @@ export function buildBaseArgs(
   return args;
 }
 
+/** Stops a child if `signal` is aborted before it ends. */
+function killOnAbort(child: SpawnedChild, signal: AbortSignal | undefined): void {
+  const onAbort = () => child.kill("SIGTERM");
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+
+  const release = () => signal?.removeEventListener("abort", onAbort);
+  child.on("close", release);
+  child.on("error", release);
+}
+
 export async function composeUp(
   options: ComposeExecOptions,
   spawnFn: ComposeSpawnFn = spawn,
@@ -120,16 +132,7 @@ export async function composeUp(
       });
     }
 
-    const onAbort = () => {
-      child.kill("SIGTERM");
-    };
-    if (options.signal) {
-      if (options.signal.aborted) {
-        child.kill("SIGTERM");
-      } else {
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
+    killOnAbort(child, options.signal);
 
     let stderrBuf = "";
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -139,7 +142,6 @@ export async function composeUp(
     });
 
     child.on("close", (code: number | null) => {
-      options.signal?.removeEventListener("abort", onAbort);
       if (options.signal?.aborted) {
         reject(new ComposeExecError("docker compose up aborted"));
       } else if (code === 0) {
@@ -155,7 +157,6 @@ export async function composeUp(
     });
 
     child.on("error", (err: Error) => {
-      options.signal?.removeEventListener("abort", onAbort);
       reject(new ComposeExecError(`docker compose up failed: ${err.message}`));
     });
   });
@@ -232,11 +233,7 @@ export async function composeWait(
   const pollInterval = options.pollInterval ?? 2000;
   const timeout = options.timeout ?? 300_000;
   const startTime = Date.now();
-  const targetServices = new Set(options.services);
-  const mustExit = new Set(options.waitForExit ?? []);
-  const mustKeepRunning = new Set(options.mustKeepRunning ?? []);
-
-  if (targetServices.size === 0) return;
+  if (options.services.length === 0) return;
 
   while (true) {
     if (options.signal?.aborted) {
@@ -253,46 +250,11 @@ export async function composeWait(
       statusByService.set(s.Service, s);
     }
 
-    let allReady = true;
-    const pending: string[] = [];
-
-    for (const service of targetServices) {
-      const status = statusByService.get(service);
-      if (!status) {
-        allReady = false;
-        pending.push(`${service} (not found)`);
-        continue;
-      }
-
-      if (status.State === "running") {
-        if (status.Health === "unhealthy") {
-          throw new ComposeExecError(`Service "${service}" is unhealthy`);
-        }
-        if (status.Health === "starting") {
-          allReady = false;
-          pending.push(`${service} (health: starting)`);
-        } else if (mustExit.has(service)) {
-          // Init-task service is still running — keep polling until it exits
-          allReady = false;
-          pending.push(`${service} (waiting to exit)`);
-        }
-        // Non-mustExit: Health "" or "healthy" → ready
-      } else if (status.State === "exited") {
-        if (status.ExitCode !== 0) {
-          throw new ComposeExecError(`Service "${service}" exited with code ${status.ExitCode}`);
-        }
-        if (mustKeepRunning.has(service)) {
-          throw new ComposeExecError(`Service "${service}" exited, but it has to keep running`);
-        }
-        // exit code 0 → completed successfully
-      } else {
-        // "created", "restarting", "paused", "removing", "dead" → keep waiting
-        allReady = false;
-        pending.push(`${service} (${status.State})`);
-      }
-    }
-
-    if (allReady) return;
+    const pending = options.services.flatMap((service) => {
+      const reason = describeWait(service, statusByService.get(service), options);
+      return reason ? [`${service} (${reason})`] : [];
+    });
+    if (pending.length === 0) return;
 
     if (Date.now() - startTime > timeout) {
       throw new ComposeExecError(`Timed out waiting for services: ${pending.join(", ")}`);
@@ -300,6 +262,34 @@ export async function composeWait(
 
     await new Promise((resolve) => setTimeout(resolve, pollInterval));
   }
+}
+
+/** What a service is still waiting for, if it isn't ready. Throws if it never will be. */
+function describeWait(
+  service: string,
+  status: ComposeServiceStatus | undefined,
+  { waitForExit = [], mustKeepRunning = [] }: ComposeWaitOptions,
+): string | undefined {
+  if (!status) return "not found";
+
+  if (status.State === "exited") {
+    if (status.ExitCode !== 0) {
+      throw new ComposeExecError(`Service "${service}" exited with code ${status.ExitCode}`);
+    }
+    if (mustKeepRunning.includes(service)) {
+      throw new ComposeExecError(`Service "${service}" exited, but it has to keep running`);
+    }
+    return undefined;
+  }
+
+  // "created", "restarting", "paused", "removing" or "dead".
+  if (status.State !== "running") return status.State;
+
+  if (status.Health === "unhealthy") {
+    throw new ComposeExecError(`Service "${service}" is unhealthy`);
+  }
+  if (status.Health === "starting") return "health: starting";
+  return waitForExit.includes(service) ? "waiting to exit" : undefined;
 }
 
 /** Stops services' containers without removing them. Does nothing for those already stopped. */
