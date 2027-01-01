@@ -335,7 +335,7 @@ function createEventOutput({ workspaceDir, json }: UpOptions) {
       // With --json, stdout carries only the final JSON line; progress goes to stderr.
       if (msg) (json ? process.stderr : process.stdout).write(msg.trimEnd() + "\n");
     },
-    /** For once the workspace is ready. It still goes to .lo1/logs/, which `lo1 logs` follows. */
+    /** For once the workspace is ready. It still goes to .lo1/logs/. */
     hideServiceOutput: () => {
       isServiceOutputHidden = true;
     },

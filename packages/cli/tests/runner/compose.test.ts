@@ -277,6 +277,15 @@ describe("composeLogs", () => {
     expect(opts?.cwd).toBe("/workspace");
   });
 
+  it("should start from the latest lines, with their times, when asked to", () => {
+    const spawnMock = mock<ComposeSpawnFn>(() => createMockChild());
+
+    composeLogs({ ...defaultOptions, tail: 50, timestamps: true }, () => { }, spawnMock);
+
+    const args = spawnMock.mock.calls[0][1].join(" ");
+    expect(args).toEndWith("logs --no-color -f --tail 50 --timestamps");
+  });
+
   it("should parse docker compose log lines with service names", () => {
     const child = createMockChild();
     child.removeAllListeners("close");
