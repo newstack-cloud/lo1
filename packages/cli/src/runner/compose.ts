@@ -62,6 +62,10 @@ export type ComposeLogLine = {
 };
 
 export type ComposeLogsOptions = ComposeExecOptions & {
+  /** Start with only this many of each container's latest lines. By default, all of them. */
+  tail?: number;
+  /** Put the time that Docker recorded at the start of each line's text. */
+  timestamps?: boolean;
   /** Leave out lines from before this. */
   since?: Date;
 };
@@ -269,12 +273,21 @@ function createLogMerger(onLog: (line: ComposeLogLine) => void) {
 }
 
 function spawnLogs(
-  { follow, since, signal, ...options }: ComposeLogsOptions & { follow?: boolean },
+  {
+    follow,
+    tail,
+    timestamps,
+    since,
+    signal,
+    ...options
+  }: ComposeLogsOptions & { follow?: boolean },
   onLine: (line: RawLogLine) => void,
   spawnFn: ComposeSpawnFn,
 ): SpawnedChild {
   const args = [...buildBaseArgs(options), "logs", "--no-color"];
   if (follow) args.push("-f");
+  if (tail !== undefined) args.push("--tail", String(tail));
+  if (timestamps) args.push("--timestamps");
   if (since) args.push("--since", since.toISOString());
   args.push(...(options.services ?? []));
   const child = spawnFn("docker", args, { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] });
