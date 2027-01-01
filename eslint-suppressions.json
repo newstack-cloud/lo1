@@ -15,17 +15,6 @@
       "count": 1
     }
   },
-  "packages/cli/src/runner/compose.ts": {
-    "complexity": {
-      "count": 1
-    },
-    "max-depth": {
-      "count": 4
-    },
-    "max-lines-per-function": {
-      "count": 2
-    }
-  },
   "packages/cli/src/runner/process.ts": {
     "max-lines-per-function": {
       "count": 1
