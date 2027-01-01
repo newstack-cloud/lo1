@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/18325dca-ee9c-4f96-ae31-9b5c759e6f2b
 
 The core runs services, infrastructure and the proxy. Plugins add service types that bring their own infrastructure, seed data and containers.
 
-NewStack is building two plugins, neither released yet: one emulates AWS services on your machine, and one runs Postgres migrations and loads seed data. You can also write your own with [`@lo1/sdk`](./packages/sdk). See [plugins](https://lo1.dev/docs/plugins).
+NewStack is building two plugins, neither released yet: one emulates AWS services on your machine, and one runs Postgres, with migrations and seed data to follow. You can also write your own with [`@lo1/sdk`](./packages/sdk). See [plugins](https://lo1.dev/docs/plugins).
 
 ## Prerequisites
 
