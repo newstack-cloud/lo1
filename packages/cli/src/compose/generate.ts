@@ -622,6 +622,16 @@ export async function discoverExtraComposeServices(
   return Object.keys(doc.services ?? {});
 }
 
+/** The project that lo1 last ran here. Undefined if its Compose file is missing or can't be read. */
+export async function readLastProject(workspaceDir: string): Promise<string | undefined> {
+  try {
+    const yaml = await readFile(join(workspaceDir, ".lo1", COMPOSE_FILE), "utf-8");
+    return (parseYaml(yaml) as ComposeDocument).name;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function writeComposeFile(yaml: string, workspaceDir = "."): Promise<string> {
   const filePath = join(workspaceDir, ".lo1", COMPOSE_FILE);
   await replaceFile(filePath, yaml);

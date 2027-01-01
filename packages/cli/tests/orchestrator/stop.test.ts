@@ -47,6 +47,7 @@ function makeDeps(overrides: Partial<StopDeps> = {}): StopDeps {
     readState: mock(() => Promise.resolve(sampleState)),
     removeState: mock(() => Promise.resolve()),
     removeNetwork: mock(() => Promise.resolve()),
+    removeVolumes: mock(() => Promise.resolve([])),
     exec: mock(() => Promise.resolve({ stdout: "", stderr: "" })),
     planTimeoutMs: 5000,
     ...overrides,
@@ -76,6 +77,46 @@ describe("stopWorkspace", () => {
     expect(deps.composeDown).not.toHaveBeenCalled();
     expect(deps.removeState).not.toHaveBeenCalled();
     expect(events.some((e) => e.kind === "phase" && e.phase.includes("No running"))).toBe(true);
+  });
+
+  describe("when the workspace has already stopped", () => {
+    async function stopAgain(clean: boolean, overrides: Partial<StopDeps> = {}) {
+      const deps = makeDeps({ readState: mock(() => Promise.resolve(null)), ...overrides });
+      const phases: string[] = [];
+      const onEvent = (e: OrchestratorEvent) => e.kind === "phase" && phases.push(e.phase);
+      await stopWorkspace({ workspaceDir: "/workspace", clean, onEvent }, deps);
+      return { deps, phases };
+    }
+
+    it("should remove the volumes it kept when asked to clean, and name them", async () => {
+      const removeVolumes = mock((_project: string) =>
+        Promise.resolve(["lo1-my-platform_db.data", "b"]),
+      );
+
+      const { phases } = await stopAgain(true, { removeVolumes });
+
+      expect(removeVolumes.mock.calls).toEqual([["lo1-my-platform"]]);
+      expect(phases.at(-1)).toBe("Removed volumes: lo1-my-platform_db.data, b");
+    });
+
+    it("should say when there are no volumes to remove", async () => {
+      const { phases } = await stopAgain(true);
+
+      expect(phases.at(-1)).toBe("Nothing is running, and there are no volumes to remove");
+    });
+
+    it("should keep the volumes when not asked to clean", async () => {
+      const { deps, phases } = await stopAgain(false);
+
+      expect(deps.removeVolumes).not.toHaveBeenCalled();
+      expect(phases.at(-1)).toBe("No running workspace found");
+    });
+
+    it("should fail when it can't read which workspace to clean", async () => {
+      const loadConfig = mock(() => Promise.reject(new Error("lo1.yaml is invalid")));
+
+      await expect(stopAgain(true, { loadConfig })).rejects.toThrow("lo1.yaml is invalid");
+    });
   });
 
   it("should stop the services it started when the state file has gone missing", async () => {

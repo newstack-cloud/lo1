@@ -498,6 +498,27 @@ export async function composePs(
 }
 
 /**
+ * Removes the volumes that Compose created for a project, and returns their names. `compose down`
+ * can't always do this: it needs the project's files, which may have changed since.
+ * External volumes stay, as Compose only labels its own.
+ */
+export async function removeComposeVolumes(
+  projectName: string,
+  exec: ExecFn = defaultExec,
+): Promise<string[]> {
+  const label = `label=com.docker.compose.project=${projectName}`;
+  try {
+    const { stdout } = await exec("docker", ["volume", "ls", "-q", "--filter", label]);
+    const volumes = stdout.split("\n").filter(Boolean);
+    if (volumes.length > 0) await exec("docker", ["volume", "rm", ...volumes]);
+    return volumes;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ComposeExecError(`Removing the workspace's volumes failed: ${message}`);
+  }
+}
+
+/**
  * Removes the workspace network if it is still there. lo1 0.5 could create it
  * itself, and `compose down` leaves it behind when the project has no services.
  */

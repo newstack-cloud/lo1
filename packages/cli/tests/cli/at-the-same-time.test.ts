@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { readState } from "../../src/orchestrator/state";
@@ -144,6 +144,66 @@ describe.skipIf(process.platform === "win32")("lo1 commands at the same time", (
     expect([await first.exited, await second.exited]).toEqual([0, 0]);
     expect(await countVolumeRemovals()).toBe(1);
     await expectNothingRunning();
+  });
+
+  describe("lo1 down --clean with no state file", () => {
+    const removedVolumes = async () =>
+      (await readLines("docker.log")).filter((line) => line.startsWith("volume rm "));
+
+    it("should remove the volumes of an earlier run when it cancels a lo1 up", async () => {
+      const plugin = `import { writeFileSync } from "node:fs";
+        export default () => ({
+          api: 1,
+          plan: () => { writeFileSync("planning", ""); return new Promise(() => {}); },
+        });`;
+      await writeFile(join(dir, "box.mjs"), plugin);
+      await writeConfig({ db: { type: "box", path: "." } }, { plugins: { box: "./box.mjs" } });
+      const up = lo1("up");
+      await waitForFile("planning");
+
+      expect(await lo1("down", "--clean").exited).toBe(0);
+
+      expect(await up.exited).toBe(130);
+      expect(await removedVolumes()).toEqual(["volume rm lo1-shop_db.data"]);
+    });
+
+    it("should remove volumes when .lo1 has been deleted", async () => {
+      await writeConfig({ api });
+
+      const down = lo1("down", "--clean");
+
+      expect(await down.exited).toBe(0);
+      expect(down.output()).toContain("Removed volumes: lo1-shop_db.data");
+      expect(existsSync(join(dir, ".lo1"))).toBe(false);
+    });
+
+    it("should remove the volumes of the project that ran, not of one it's since been renamed to", async () => {
+      await writeConfig({ api });
+      await lo1("up", "--detach").exited;
+      await lo1("down").exited;
+      expect(await removedVolumes()).toEqual([]);
+      await writeConfig({ api }, { name: "store" });
+
+      expect(await lo1("down", "--clean").exited).toBe(0);
+
+      expect(await removedVolumes()).toEqual(["volume rm lo1-shop_db.data"]);
+    });
+
+    it("should remove the volumes of the project that ran when lo1 up failed after a rename", async () => {
+      await writeConfig({ api });
+      await lo1("up", "--detach").exited;
+      await lo1("down").exited;
+      await writeConfig({ api }, { name: "store" });
+      // A directory in place of the proxy's config stops lo1 up before it starts anything.
+      const caddyfile = join(dir, ".lo1", "Caddyfile");
+      await rm(caddyfile);
+      await mkdir(caddyfile);
+      expect(await lo1("up", "--detach").exited).toBe(1);
+
+      expect(await lo1("down", "--clean").exited).toBe(0);
+
+      expect(await removedVolumes()).toEqual(["volume rm lo1-shop_db.data"]);
+    });
   });
 
   it("should run a container's preStop hook when lo1 up is cancelled", async () => {

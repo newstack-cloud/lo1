@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   composeUp,
   removeComposeNetwork,
+  removeComposeVolumes,
   composeWait,
   composeLogs,
   startWithLogs,
@@ -880,5 +881,40 @@ describe("removeComposeNetwork", () => {
     await removeComposeNetwork("lo1-shop", "lo1-shop-network", exec);
 
     expect(exec.mock.calls[0][1]).toEqual(["network", "rm", "lo1-shop_lo1-shop-network"]);
+  });
+});
+
+describe("removeComposeVolumes", () => {
+  it("should remove only the volumes labelled with the project, and return their names", async () => {
+    execMock.mockImplementationOnce(() =>
+      Promise.resolve({ stdout: "lo1-shop_db.data\nlo1-shop_cache\n", stderr: "" }),
+    );
+
+    const removed = await removeComposeVolumes("lo1-shop", execMock);
+
+    expect(removed).toEqual(["lo1-shop_db.data", "lo1-shop_cache"]);
+    const label = "label=com.docker.compose.project=lo1-shop";
+    expect(execMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["volume", "ls", "-q", "--filter", label],
+      ["volume", "rm", "lo1-shop_db.data", "lo1-shop_cache"],
+    ]);
+  });
+
+  it("should not ask Docker to remove anything when the project has no volumes", async () => {
+    expect(await removeComposeVolumes("lo1-shop", execMock)).toEqual([]);
+
+    expect(execMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("should fail with Docker's reason, such as a volume still in use", async () => {
+    execMock.mockImplementation((_cmd, args) =>
+      args.includes("rm")
+        ? Promise.reject(new Error("volume is in use"))
+        : Promise.resolve({ stdout: "lo1-shop_db.data\n", stderr: "" }),
+    );
+
+    await expect(removeComposeVolumes("lo1-shop", execMock)).rejects.toThrow(
+      "Removing the workspace's volumes failed: volume is in use",
+    );
   });
 });
