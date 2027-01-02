@@ -5,7 +5,7 @@ import type { ServicePlan, WorkspaceConfig } from "@lo1/sdk";
 import { loadWorkspaceConfig } from "../../config/loader";
 import { checkReferences } from "../../discovery/check-references";
 import { buildEndpointRegistry } from "../../discovery/registry";
-import { appendLog } from "../../logs/writer";
+import { logEvent } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import {
   applyStartOptions,
@@ -45,11 +45,7 @@ export function validateRestartTargets(names: string[], config: WorkspaceConfig)
 function createRestartEventHandler(workspaceDir: string): (event: OrchestratorEvent) => void {
   const format = createEventFormatter();
   return (event) => {
-    if (event.kind === "output") {
-      void appendLog(workspaceDir, event.line.service, event.line.text).catch(() => {});
-    } else if (event.kind === "hook") {
-      void appendLog(workspaceDir, "hooks", event.output.text).catch(() => {});
-    }
+    logEvent(workspaceDir, event);
     const message = format(event);
     if (message) process.stdout.write(message.trimEnd() + "\n");
   };
@@ -272,7 +268,10 @@ async function restartAndRecord(
     await restartService(name, previous, { ...ctx, onStarted }, plan);
   } finally {
     const latest = current.get(name);
-    if (latest && latest !== previous) await finish(latest);
-    else await record.forgetEnded();
+    if (latest && latest !== previous) {
+      await finish(latest);
+    } else {
+      await record.forgetEnded();
+    }
   }
 }

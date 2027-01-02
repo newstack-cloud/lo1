@@ -1,14 +1,14 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { Lo1Error } from "../errors";
 import { createLog } from "../debug";
+import { buildLogsHint } from "../logs/writer";
 
 const debug = createLog("readiness");
 
 export class ReadinessProbeError extends Lo1Error {
   constructor(service: string, url: string, reason: string) {
-    super(`Readiness probe failed for "${service}": ${reason} (${url})`, "ReadinessProbeError", {
-      service,
-      url,
-    });
+    const message = `Readiness probe failed for "${service}": ${reason} (${url})`;
+    super(`${message}. ${buildLogsHint(service)}`, "ReadinessProbeError", { service, url });
     this.name = "ReadinessProbeError";
   }
 }
@@ -77,7 +77,8 @@ export async function waitForReady(
       );
     }
 
-    await new Promise((resolve) => setTimeout(resolve, interval));
+    // Aborting ends the wait early, and the check at the top of the loop then throws.
+    await sleep(interval, undefined, { signal: options.signal }).catch(() => {});
     interval = Math.min(interval * backoff, maxInterval);
   }
 }

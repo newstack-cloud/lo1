@@ -173,6 +173,45 @@ describe("startProcess", () => {
       expect(handle.running).toBe(false);
     });
 
+    it("should say that a command failed while something it started holds the output open", async () => {
+      const lines: string[] = [];
+      const handle = startProcess({
+        serviceName: "api",
+        command: "sleep 30 & echo the reason; exit 3",
+        cwd: tmpdir(),
+        env: {},
+        onOutput: (line) => lines.push(line.text),
+      });
+
+      expect(await handle.commandExited).toBe(3);
+
+      expect(lines).toEqual(["the reason"]);
+      expect(handle.running).toBe(true);
+      await handle.stop(2000);
+    });
+
+    it("should wait a moment for output that arrives after a command has failed", async () => {
+      const lines: string[] = [];
+      const handle = startProcess({
+        serviceName: "api",
+        command: "(sleep 0.1; echo the reason) & exit 3",
+        cwd: tmpdir(),
+        env: {},
+        onOutput: (line) => lines.push(line.text),
+      });
+
+      expect(await handle.commandExited).toBe(3);
+
+      expect(lines).toEqual(["the reason"]);
+    });
+
+    it("should say that a command has ended when it couldn't run", async () => {
+      const cwd = join(tmpdir(), "no-such-folder");
+      const handle = startProcess({ serviceName: "api", command: "true", cwd, env: {} });
+
+      expect(await handle.commandExited).toBeNull();
+    });
+
     it("should stop what a command leaves running after it exits", async () => {
       const { handle, childPid } = await startPrintingPid("sleep 30 >/dev/null 2>&1 & echo $!");
       await handle.exitPromise;

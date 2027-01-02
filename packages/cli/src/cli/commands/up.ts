@@ -22,7 +22,7 @@ import type { ServiceHandle } from "../../orchestrator/service";
 import { buildEndpointRegistry } from "../../discovery/registry";
 import { resolvePluginSettings } from "../../plugin/settings";
 import { collectDomains, serviceUrl } from "../../proxy/domains";
-import { appendLog, logDir } from "../../logs/writer";
+import { logDir, logEvent } from "../../logs/writer";
 import { createEventFormatter } from "../../output/format";
 import type {
   LoadedServices,
@@ -317,6 +317,12 @@ function readUpOptions(options: OptionValues): UpOptions {
   };
 }
 
+/** Whether to leave an event off the screen. Lines read back from a log are there to be shown. */
+export function isHidden(event: OrchestratorEvent, isServiceOutputHidden: boolean): boolean {
+  if (event.kind !== "output" || event.line.isLogged) return false;
+  return isServiceOutputHidden || event.line.service.endsWith("-proxy");
+}
+
 /** Prints events, and writes the output of services and hooks to their logs. */
 function createEventOutput({ workspaceDir, json }: UpOptions) {
   const formatEvent = createEventFormatter();
@@ -324,12 +330,8 @@ function createEventOutput({ workspaceDir, json }: UpOptions) {
 
   return {
     onEvent: (event: OrchestratorEvent) => {
-      if (event.kind === "output") {
-        void appendLog(workspaceDir, event.line.service, event.line.text).catch(() => {});
-        if (isServiceOutputHidden || event.line.service.endsWith("-proxy")) return;
-      } else if (event.kind === "hook") {
-        void appendLog(workspaceDir, "hooks", event.output.text).catch(() => {});
-      }
+      logEvent(workspaceDir, event);
+      if (isHidden(event, isServiceOutputHidden)) return;
 
       const msg = formatEvent(event);
       // With --json, stdout carries only the final JSON line; progress goes to stderr.

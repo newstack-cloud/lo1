@@ -21,6 +21,8 @@ export type OutputLine = {
   stream: "stdout" | "stderr";
   text: string;
   timestamp: Date;
+  /** Whether it was read back from the service's log, so it mustn't be written there again. */
+  isLogged?: boolean;
 };
 
 export type ProcessRunnerOptions = {
@@ -44,7 +46,10 @@ export type ProcessHandle = {
   readonly pid: number | undefined;
   readonly running: boolean;
   stop(timeoutMs?: number): Promise<number | null>;
+  /** Settles once the command has ended and nothing that it started holds its output open. */
   readonly exitPromise: Promise<number | null>;
+  /** Settles once the command has ended, even if something that it started is still running. */
+  readonly commandExited: Promise<number | null>;
   /** Lets lo1 exit while the process keeps running. Only meaningful with logFile. */
   detach(): void;
 };
@@ -130,6 +135,20 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
   return Promise.race([promise.then(() => true), timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Leaves a moment for the command's last output to arrive, which can be why it failed. */
+function waitForCommand(
+  child: ChildProcess,
+  closed: Promise<number | null>,
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    child.on("exit", (code) => {
+      void settlesWithin(closed, EXIT_WAIT_MS).then(() => resolve(code));
+    });
+    // There's no "exit" for a command that couldn't run.
+    void closed.then(resolve);
+  });
+}
+
 export function startProcess(
   options: ProcessRunnerOptions,
   spawnFn: SpawnFn = defaultSpawn,
@@ -189,6 +208,7 @@ export function startProcess(
     },
     stop,
     exitPromise,
+    commandExited: waitForCommand(child, exitPromise),
     detach: () => child.unref(),
   };
 }

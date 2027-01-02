@@ -1,5 +1,8 @@
-import { describe, it, expect, mock } from "bun:test";
-import { resolve } from "node:path";
+import { afterEach, beforeEach, describe, it, expect, mock } from "bun:test";
+import { appendFileSync } from "node:fs";
+import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   startService,
   ServiceStartError,
@@ -7,7 +10,8 @@ import {
   type StartServiceDeps,
 } from "../../src/orchestrator/service";
 import { ComposeExecError } from "../../src/runner/compose";
-import type { ProcessHandle } from "../../src/runner/process";
+import { initLogDir, logDir } from "../../src/logs/writer";
+import type { OutputLine, ProcessHandle } from "../../src/runner/process";
 import { ReadinessProbeError } from "../../src/readiness/probe";
 import type { WorkspaceConfig, ServiceConfig, ServicePlan } from "@lo1/sdk";
 import {
@@ -44,6 +48,7 @@ function fakeProcess(serviceName: string, overrides: Partial<ProcessHandle> = {}
     running: true,
     stop: mock(() => Promise.resolve(0)),
     exitPromise: new Promise(() => {}),
+    commandExited: new Promise(() => {}),
     detach: mock(() => {}),
     ...overrides,
   };
@@ -68,7 +73,12 @@ const compose = { projectName: "lo1-my-platform", fileArgs: [".lo1/c.yaml"], cwd
 
 function exitingProcess(code: number | null, stop = mock(() => Promise.resolve(code))) {
   return mock(({ serviceName }: { serviceName: string }) =>
-    fakeProcess(serviceName, { running: false, stop, exitPromise: Promise.resolve(code) }),
+    fakeProcess(serviceName, {
+      running: false,
+      stop,
+      exitPromise: Promise.resolve(code),
+      commandExited: Promise.resolve(code),
+    }),
   );
 }
 
@@ -83,6 +93,18 @@ function makeOptions(overrides: Partial<StartServiceOptions> = {}): StartService
     compose,
     ...overrides,
   };
+}
+
+/**
+ * The error from starting a service, or undefined if it started. `expect().rejects` would ignore
+ * the test's timeout, and hang if the service never started or failed.
+ */
+async function getStartError(options: StartServiceOptions, deps: StartServiceDeps) {
+  try {
+    await startService(options, deps);
+  } catch (err) {
+    return (err as Error).message;
+  }
 }
 
 describe("startService", () => {
@@ -715,6 +737,144 @@ describe("startService", () => {
 
     await expect(startService(options, deps)).rejects.toThrow(ReadinessProbeError);
     expect(stopMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe("when the command ends before the readiness probe succeeds", () => {
+    const config = makeConfig({ api: { readinessProbe: "http://localhost:3000/health" } });
+    const options = makeOptions({ serviceConfig: config.services.api, config });
+
+    it.each([
+      ["exited with code 1", 1],
+      ["couldn't run or was killed", null],
+    ])("should fail at once and stop probing if it %s", async (reason, code) => {
+      let probe: AbortSignal | undefined;
+      const deps = makeDeps({
+        // Something that it started still holds the output open, so `exitPromise` hasn't settled.
+        startProcess: mock(({ serviceName }) =>
+          fakeProcess(serviceName, { commandExited: Promise.resolve(code) }),
+        ),
+        waitForReady: mock(({ signal }) => {
+          probe = signal;
+          return new Promise<void>(() => {});
+        }),
+      });
+
+      expect(await getStartError(options, deps)).toBe(
+        `Service "api" ${reason} before it was ready. Run lo1 logs api to see its output`,
+      );
+      expect(probe?.aborted).toBe(true);
+    });
+
+    it("should keep probing if it exited with code 0, as it can have left a server running", async () => {
+      const deps = makeDeps({
+        startProcess: exitingProcess(0),
+        waitForReady: async () => {
+          await Bun.sleep(20);
+          throw new Error("the probe's own result");
+        },
+      });
+
+      expect(await getStartError(options, deps)).toBe("the probe's own result");
+    });
+  });
+
+  it("should stop probing when startup is aborted", async () => {
+    const config = makeConfig({ api: { readinessProbe: "http://localhost:3000/health" } });
+    const controller = new AbortController();
+    const deps = makeDeps({
+      waitForReady: mock(
+        ({ signal }) =>
+          new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("probe aborted")));
+          }),
+      ),
+    });
+    const { signal } = controller;
+    const options = makeOptions({ serviceConfig: config.services.api, config, signal });
+
+    setTimeout(() => controller.abort(), 20);
+
+    expect(await getStartError(options, deps)).toBe("probe aborted");
+  });
+
+  describe("when a process fails to start", () => {
+    let workspaceDir: string;
+    beforeEach(async () => {
+      workspaceDir = await mkdtemp(join(tmpdir(), "lo1-service-test-"));
+      await initLogDir(workspaceDir);
+      await appendFile(join(logDir(workspaceDir), "api.log"), "from an earlier run\n");
+    });
+    afterEach(() => rm(workspaceDir, { recursive: true, force: true }));
+
+    /** Starts a service whose command writes to its log and then fails. */
+    async function failToStart(
+      service: Partial<ServiceConfig>,
+      { lineCount = 25, ...overrides }: Partial<StartServiceOptions> & { lineCount?: number } = {},
+    ) {
+      const config = makeConfig({ api: service });
+      const shown: OutputLine[] = [];
+      const startProcess = mock(({ serviceName }: { serviceName: string }) => {
+        const lines = Array.from({ length: lineCount }, (_, i) => `line ${i + 1}\n`);
+        appendFileSync(join(logDir(workspaceDir), "api.log"), lines.join(""));
+        const exited = Promise.resolve(1);
+        return fakeProcess(serviceName, { exitPromise: exited, commandExited: exited });
+      });
+      const waitForReady = () => new Promise<void>(() => {});
+      const options = makeOptions({
+        serviceConfig: config.services.api,
+        config,
+        workspaceDir,
+        detached: true,
+        onOutput: (line) => shown.push(line),
+        ...overrides,
+      });
+      const error = await getStartError(options, makeDeps({ startProcess, waitForReady }));
+      return { error, shown };
+    }
+
+    it.each([
+      ["an init task", { initTask: true }],
+      ["a service that isn't ready yet", { readinessProbe: "http://localhost:3000/health" }],
+    ])("should show the last 20 lines of its log when detached: %s", async (_case, service) => {
+      const { error, shown } = await failToStart(service);
+
+      expect(error).toContain("exited with code 1");
+      expect(error).toEndWith("Run lo1 logs api to see its output");
+      expect(shown).toHaveLength(20);
+      expect(shown[0]).toMatchObject({ service: "api", text: "line 6", isLogged: true });
+      expect(shown[19].text).toBe("line 25");
+    });
+
+    it("should leave out what an earlier run wrote to its log", async () => {
+      const { shown } = await failToStart({ initTask: true }, { lineCount: 2 });
+
+      expect(shown.map(({ text }) => text)).toEqual(["line 1", "line 2"]);
+    });
+
+    it("should not show its output again when not detached", async () => {
+      const { shown } = await failToStart({ initTask: true }, { detached: false });
+
+      expect(shown).toEqual([]);
+    });
+
+    it("should not show its output after Ctrl+C", async () => {
+      const { error, shown } = await failToStart(
+        { initTask: true },
+        { signal: AbortSignal.abort() },
+      );
+
+      expect(error).toBe("Startup aborted");
+      expect(shown).toEqual([]);
+    });
+
+    it("should still say why it failed when its log can't be read", async () => {
+      const { error } = await failToStart(
+        { initTask: true },
+        { workspaceDir: "/no/such/workspace" },
+      );
+
+      expect(error).toStartWith('Init task "api" exited with code 1.');
+    });
   });
 
   it("should not call waitForReady when readinessProbe is not configured", async () => {
