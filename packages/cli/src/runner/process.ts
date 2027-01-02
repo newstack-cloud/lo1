@@ -90,6 +90,35 @@ function getShellArgs(command: string): { cmd: string; args: string[] } {
   return { cmd: "sh", args: ["-c", command] };
 }
 
+function spawnCommand(options: ProcessRunnerOptions, spawnFn: SpawnFn): ChildProcess {
+  const { cmd, args } = getShellArgs(options.command);
+  const env = { ...inheritedEnv(options.omit), ...options.env };
+  if (options.logFile) {
+    return spawnDetached(spawnFn, cmd, args, { ...options, logFile: options.logFile, env });
+  }
+
+  return spawnFn(cmd, args, {
+    cwd: options.cwd,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    // Its own process group, so that lo1 can stop everything the command starts. It also
+    // keeps Ctrl+C for lo1, which runs preStop hooks before it stops anything. Not on
+    // Windows, where this would open a console window, so Ctrl+C still reaches services.
+    detached: platform() !== "win32",
+  });
+}
+
+function forwardOutput(child: ChildProcess, options: ProcessRunnerOptions): void {
+  const { onOutput, serviceName: service } = options;
+  if (!onOutput) return;
+
+  for (const stream of ["stdout", "stderr"] as const) {
+    const source = child[stream];
+    if (!source) continue;
+    followLines(source, (text) => onOutput({ service, stream, text, timestamp: new Date() }));
+  }
+}
+
 const DEFAULT_STOP_TIMEOUT = 5000;
 const EXIT_WAIT_MS = 500;
 
@@ -107,22 +136,9 @@ export function startProcess(
 ): ProcessHandle {
   // Not the command, which can have a password from a reference in it.
   debug("startProcess: cwd=%s", options.cwd);
-  const { cmd, args } = getShellArgs(options.command);
-  const mergedEnv = { ...inheritedEnv(options.omit), ...options.env };
-
-  const isDetached = options.logFile !== undefined;
-  const child = options.logFile
-    ? spawnDetached(spawnFn, cmd, args, { ...options, logFile: options.logFile, env: mergedEnv })
-    : spawnFn(cmd, args, {
-        cwd: options.cwd,
-        env: mergedEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-        // Its own process group, so that lo1 can stop everything the command starts. It also
-        // keeps Ctrl+C for lo1, which runs preStop hooks before it stops anything. Not on
-        // Windows, where this would open a console window, so Ctrl+C still reaches services.
-        detached: platform() !== "win32",
-      });
-  debug("startProcess: pid=%d detached=%s", child.pid, isDetached);
+  const child = spawnCommand(options, spawnFn);
+  debug("startProcess: pid=%d detached=%s", child.pid, options.logFile !== undefined);
+  forwardOutput(child, options);
 
   let isRunning = true;
   let hasLeftovers = false;
@@ -134,21 +150,6 @@ export function startProcess(
     hasLeftovers &&= child.pid !== undefined && isGroupAlive(child.pid);
     return isRunning || hasLeftovers;
   };
-
-  const makeOutputLine = (stream: "stdout" | "stderr", text: string): OutputLine => ({
-    service: options.serviceName,
-    stream,
-    text,
-    timestamp: new Date(),
-  });
-
-  const onOutput = options.onOutput;
-  if (onOutput && child.stdout) {
-    followLines(child.stdout, (line) => onOutput(makeOutputLine("stdout", line)));
-  }
-  if (onOutput && child.stderr) {
-    followLines(child.stderr, (line) => onOutput(makeOutputLine("stderr", line)));
-  }
 
   const exitPromise = new Promise<number | null>((resolve) => {
     child.on("error", () => {
