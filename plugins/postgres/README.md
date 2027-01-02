@@ -63,7 +63,7 @@ api:
 
 Postgres only uses `user` and `password` when it first sets up its data. If you change one later, it won't start until you change it back or delete the data. `parameters` can change at any time, except a few that the plugin relies on, such as `port` and `data_directory`, which are refused.
 
-Postgres listens on port 5432 of your machine. Set the service's `hostPort` to change that.
+Postgres listens on port 5432 of your machine. Set the service's `hostPort` to change that. Other machines on your network can't reach it, or Adminer, unless the service has `exposeToNetwork: true`.
 
 Use these settings rather than `POSTGRES_USER`, `POSTGRES_PASSWORD` or `PGDATA` in the service's `env`: the plugin can't see them, so `DATABASE_URL` and the outputs would be wrong, or the data wouldn't be kept.
 
