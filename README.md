@@ -19,10 +19,10 @@ https://github.com/user-attachments/assets/18325dca-ee9c-4f96-ae31-9b5c759e6f2b
 
 ## Packages
 
-| Package                                      | Description                                                                                                                |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| [`@lo1/cli`](./packages/cli)                 | The `lo1` command: `init`, `up`, `down`, `restart`, `status`, `logs`, `doctor`, `hosts` and `tls-setup`                    |
-| [`@lo1/sdk`](./packages/sdk)                 | Plugin SDK: types, config schemas and utilities for plugin authors, and the JSON Schema for `lo1.yaml`                     |
+| Package                      | Description                                                                                             |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
+| [`@lo1/cli`](./packages/cli) | The `lo1` command: `init`, `up`, `down`, `restart`, `status`, `logs`, `doctor`, `hosts` and `tls-setup` |
+| [`@lo1/sdk`](./packages/sdk) | Plugin SDK: types, config schemas and utilities for plugin authors, and the JSON Schema for `lo1.yaml`  |
 
 ## Plugins
 
@@ -103,6 +103,36 @@ proxy:
 
 The `@lo1/sdk` package publishes a [JSON Schema](./packages/sdk/schemas/lo1.v1.schema.json) for IDE autocompletion and validation.
 
+## Network access
+
+Only your own machine can reach the proxy, and the ports of the containers that
+lo1 runs. To open them to other devices on your network, such as a phone for mobile testing:
+
+```yaml
+proxy:
+  exposeToNetwork: true # every service with a domain
+
+services:
+  db:
+    exposeToNetwork: true # this service's own ports
+```
+
+lo1 doesn't change who can reach a service that runs as a process, such as a dev
+server, or the ports in your own Compose files. Those decide for themselves.
+
+- **Other devices need to find your domains too.** See
+  [Reaching the domains from other devices](#reaching-the-domains-from-other-devices).
+- **Docker Desktop for Mac 4.97 and later** only opens ports below 1024, such as
+  80 and 443, if you also turn on "Allow privileged port forwarding to external
+  machines" in Settings > Advanced.
+- **Docker Desktop for Mac 4.88 and earlier** needs privileged port mapping turned
+  on in Settings > Advanced for the proxy to use ports 80 and 443. Or set
+  `proxy.port` and `proxy.tls.port` to ports above 1023.
+- **Docker Engine before 28.0** on Linux has a bug that lets machines on the same
+  local network reach these ports anyway. Update it if that matters to you.
+- **Containers on Linux** can't reach these ports through `host.docker.internal`.
+  Use the service's name instead, such as `db:5432`.
+
 ## TLS
 
 `proxy.tls.mode` picks how the proxy gets its certificates.
@@ -172,11 +202,14 @@ single credential take extra environment variables through `env: [...]` and
 nested directive options through `options: {...}`. Use `module` to override the
 Go module path when you need a specific version.
 
-**Reaching the domains from other devices.** Real certificates are only half of
-what is needed, because the other devices also have to resolve those names to
-this machine. Point A records for the domain, or for the wildcard, at this
-machine's LAN IP in the DNS zone you already control, or add the hosts to your
-router's DNS. lo1's `/etc/hosts` management only covers the machine running it.
+### Reaching the domains from other devices
+
+Real certificates are only part of what is needed. Set
+`proxy.exposeToNetwork: true`, as [Network access](#network-access) describes.
+The other devices also have to resolve those names to this machine. Point A
+records for the domain, or for the wildcard, at this machine's LAN IP in the DNS
+zone you already control, or add the hosts to your router's DNS. lo1's
+`/etc/hosts` management only covers the machine running it.
 
 ## Contributing
 

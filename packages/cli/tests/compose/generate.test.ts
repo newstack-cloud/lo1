@@ -18,6 +18,7 @@ import {
   composeHelperServices,
   readComposeHelpers,
 } from "../../src/compose/generate";
+import { onEveryAddress, onThisMachine } from "./ports";
 
 function makeConfig(
   services: Record<string, Record<string, unknown>>,
@@ -42,6 +43,15 @@ function parseResult(yaml: string): any {
   return parseYaml(yaml);
 }
 
+function publishedPorts(service: object, proxy: object) {
+  const config = makeConfig(
+    { db: { mode: "container", containerImage: "postgres:18", port: 5432, ...service } },
+    { proxy: { enabled: true, port: 80, tld: "local", tls: { enabled: true }, ...proxy } } as never,
+  );
+  const { services } = parseResult(generateCompose(config).yaml);
+  return { ports: services.db.ports, proxyPorts: services[proxyServiceId("test-ws")].ports };
+}
+
 describe("generateCompose", () => {
   it("should generate compose for a single container-mode service", () => {
     const config = makeConfig({
@@ -53,7 +63,7 @@ describe("generateCompose", () => {
 
     expect(doc.name).toBe("lo1-test-ws");
     expect(doc.services.api.image).toBe("my-api:latest");
-    expect(doc.services.api.ports).toEqual(["3000:3000"]);
+    expect(doc.services.api.ports).toContain(onThisMachine("3000:3000"));
     expect(doc.services.api.networks).toEqual([networkId("test-ws")]);
     expect(doc.networks[networkId("test-ws")].driver).toBe("bridge");
     expect(result.projectName).toBe("lo1-test-ws");
@@ -94,7 +104,7 @@ describe("generateCompose", () => {
 
     expect(doc.services[proxyServiceId("test-ws")]).toBeDefined();
     expect(doc.services[proxyServiceId("test-ws")].image).toBe("caddy:2-alpine");
-    expect(doc.services[proxyServiceId("test-ws")].ports).toContain("80:80");
+    expect(doc.services[proxyServiceId("test-ws")].ports).toContain(onThisMachine("80:80"));
     expect(doc.services[proxyServiceId("test-ws")].restart).toBe("unless-stopped");
     expect(doc.volumes.caddy_data).toBeDefined();
   });
@@ -127,7 +137,7 @@ describe("generateCompose", () => {
     const result = generateCompose(config);
     const doc = parseResult(result.yaml);
 
-    expect(doc.services[proxyServiceId("test-ws")].ports).toContain("443:443");
+    expect(doc.services[proxyServiceId("test-ws")].ports).toContain(onThisMachine("443:443"));
   });
 
   it("should collect file args from service compose overrides and extraCompose string", () => {
@@ -161,7 +171,31 @@ describe("generateCompose", () => {
 
     const doc = parseResult(generateCompose(config).yaml);
 
-    expect(doc.services.db.ports).toEqual(["15432:5432"]);
+    expect(doc.services.db.ports).toContain(onThisMachine("15432:5432"));
+  });
+
+  it("should open nothing to the network by default", () => {
+    const { ports, proxyPorts } = publishedPorts({}, {});
+
+    for (const port of [...ports, ...proxyPorts]) {
+      expect(port).toMatch(/^(127\.0\.0\.1|\[::1\]):/);
+    }
+  });
+
+  it("should open only the proxy to the network when the proxy has exposeToNetwork", () => {
+    const proxy = { port: 8080, tls: { enabled: true, port: 8443 }, exposeToNetwork: true };
+    const { ports, proxyPorts } = publishedPorts({}, proxy);
+
+    expect(proxyPorts).toEqual([onEveryAddress("8080:80"), onEveryAddress("8443:443")]);
+    expect(ports).toContain(onThisMachine("5432:5432"));
+  });
+
+  it("should open only the service to the network when a service has exposeToNetwork", () => {
+    const { ports, proxyPorts } = publishedPorts({ exposeToNetwork: true }, {});
+
+    expect(ports).toEqual([onEveryAddress("5432:5432")]);
+    expect(proxyPorts).toContain(onThisMachine("80:80"));
+    expect(proxyPorts).toContain(onThisMachine("443:443"));
   });
 
   it("should ignore per-service compose files unless the service is in container mode", () => {

@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import type { ContainerDef, ContainerRun, ServicePlan } from "@lo1/sdk";
 import type { PlannedServices } from "../../src/discovery/ports";
+import { onEveryAddress, onThisMachine } from "../compose/ports";
 import {
   createWorkspace,
   fixturePlan,
@@ -96,15 +97,37 @@ describe("a plugin's containers", () => {
     await workspace.up({ withoutRunning: true });
 
     const { services } = await workspace.composeFile();
-    expect(services.db).toMatchObject({ image: "db:1", healthcheck, ports: ["54329:5432"] });
+    expect(services.db).toMatchObject({ image: "db:1", healthcheck });
+    expect(services.db.ports).toContain(onThisMachine("54329:5432"));
     expect(services.db.environment.MODE).toBe("dev");
     expect(services["db-ui"]).toMatchObject({
       image: "ui:1",
-      ports: ["8080:8080"],
       depends_on: { db: { condition: "service_healthy" } },
     });
+    expect(services["db-ui"].ports).toContain(onThisMachine("8080:8080"));
     expect(services.db.networks).toBeDefined();
     expect(services["db-ui"].networks).toEqual(services.db.networks);
+  });
+
+  it("should open all of a plugin's ports to the network when the service has exposeToNetwork", async () => {
+    workspace = await createWorkspace({
+      plugin: {
+        plan: () => ({
+          run: {
+            kind: "containers",
+            containers: { main: { image: "db:1" }, ui: { image: "ui:1" } },
+            ports: { main: { port: 5432 }, ui: { container: "ui", port: 8080 } },
+          },
+        }),
+      },
+      services: { db: { type: "box", path: ".", exposeToNetwork: true } },
+    });
+
+    await workspace.up({ withoutRunning: true });
+
+    const { services } = await workspace.composeFile();
+    expect(services.db.ports).toEqual([onEveryAddress("5432:5432")]);
+    expect(services["db-ui"].ports).toEqual([onEveryAddress("8080:8080")]);
   });
 
   it("should build an image, tagged with the name the plan gives", async () => {

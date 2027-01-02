@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ServicePlan, WatchSignal } from "@lo1/sdk";
 import type { ContainerExecOptions } from "../../src/runner/exec";
+import { onThisMachine } from "../compose/ports";
 import { createWorkspace, fixturePlan, hasEvent, mentions, type TestWorkspace } from "./workspace";
 
 let workspace: TestWorkspace;
@@ -757,7 +758,8 @@ describe("a plugin service's lifecycle", () => {
       await restarting;
 
       const { services, volumes } = await workspace.composeFile();
-      expect(services.db).toMatchObject({ image: "db:2", ports: ["5432:5432"] });
+      expect(services.db).toMatchObject({ image: "db:2" });
+      expect(services.db.ports).toContain(onThisMachine("5432:5432"));
       expect(volumes).toEqual({ "db.data": {} });
       expect(services.cache).toEqual(composeBefore.services.cache);
       expect(workspace.journal).toContain("recreate db");
