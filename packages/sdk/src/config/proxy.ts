@@ -61,6 +61,11 @@ export const proxyConfigSchema = z.object({
   enabled: z.boolean().default(true),
   port: z.number().default(80),
   tld: z.string().default("local"),
+  /**
+   * Whether other machines on the network can reach the proxy, and through it every service with a
+   * domain. By default, only this one can.
+   */
+  exposeToNetwork: z.boolean().optional(),
   tls: tlsConfigSchema.optional(),
 });
 

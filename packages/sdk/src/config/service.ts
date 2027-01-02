@@ -14,6 +14,12 @@ export const serviceConfigSchema = z.object({
   port: z.number().optional(),
   hostPort: z.number().optional(),
   /**
+   * Whether other machines on the network can reach the ports that lo1 publishes for the service's
+   * containers. By default, only this one can. It doesn't change a service that runs as a process,
+   * which decides for itself, or the ports in a service's own Compose file.
+   */
+  exposeToNetwork: z.boolean().optional(),
+  /**
    * What the service's own URL starts with, such as `redis`. `http` by default. Leave it as
    * `http` for a service that only gets HTTPS from the proxy. The proxy leaves out a service whose
    * scheme isn't `http`, `https`, `ws` or `wss`.

@@ -58,6 +58,9 @@
           "default": "local",
           "type": "string"
         },
+        "exposeToNetwork": {
+          "type": "boolean"
+        },
         "tls": {
           "type": "object",
           "properties": {
@@ -172,6 +175,9 @@
           },
           "hostPort": {
             "type": "number"
+          },
+          "exposeToNetwork": {
+            "type": "boolean"
           },
           "scheme": {
             "type": "string",
