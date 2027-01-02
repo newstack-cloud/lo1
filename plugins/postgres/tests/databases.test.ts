@@ -15,6 +15,7 @@ async function prepare(settings: object, answer: (call: Call) => string = () => 
     path: "/work/shop",
     workspace: { name: "shop", dir: "/work/shop" },
     config: settingsSchema.parse(settings),
+    outputs: {},
     step: async (title, run) => {
       steps.push(`${title}: ${await run()}`);
     },

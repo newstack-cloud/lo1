@@ -19,6 +19,26 @@ describe("a Postgres service's settings", () => {
   });
 
   it.each([
+    [true, { hostPort: 8081 }],
+    [{}, { hostPort: 8081 }],
+    [{ hostPort: 9000 }, { hostPort: 9000 }],
+    [false, undefined],
+  ])("should read adminer: %p as %p", (adminer, expected) => {
+    expect(settingsSchema.parse({ adminer }).adminer).toEqual(expected);
+  });
+
+  it.each(["yes", 9000])("should say what adminer can be, when it's %p", (adminer) => {
+    expect(messagesFor({ adminer })).toEqual(["Expected true, false or { hostPort: <port> }"]);
+  });
+
+  it.each([{ hostPort: 0 }, { hostPort: 65536 }, { hostPort: 80.5 }, { port: 9000 }])(
+    "should refuse %p as Adminer's settings",
+    (adminer) => {
+      expect(messagesFor({ adminer })).toHaveLength(1);
+    },
+  );
+
+  it.each([
     [17, "postgres:17"],
     ["17", "postgres:17"],
     ["17.10", "postgres:17.10"],
