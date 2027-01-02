@@ -294,6 +294,21 @@ describe("restartServices", () => {
       expect(await isRecordedAlive("search")).toBe(true);
     });
 
+    it("should not say that the new process was left as it is when it has ended", async () => {
+      const probe = { readinessProbe: "http://127.0.0.1:1/health" };
+      await writeWorkspace(
+        { search: { ...sleeper({ command: "echo bad edit; exit 7" }), ...probe } },
+        { services: {}, plannedServices: { search: { kind: "process" } } },
+      );
+
+      const error = await restart("search").catch((err: Error) => err.message);
+
+      expect(error).toBe(
+        'Service "search" exited with code 7 before it was ready. ' +
+          "Run lo1 logs search to see its output",
+      );
+    });
+
     it("should forget the old process when the new one can't start", async () => {
       await writeWorkspace(
         { search: sleeper() },

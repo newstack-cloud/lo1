@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { initLogDir, appendLog, flushLogs, logDir } from "../../src/logs/writer";
+import { initLogDir, appendLog, flushLogs, logDir, logEvent } from "../../src/logs/writer";
 
 let workspaceDir: string;
 
@@ -81,5 +81,31 @@ describe("flushLogs", () => {
     void appendLog(workspaceDir, "api", "there's no log folder").catch(() => {});
 
     await expect(flushLogs()).resolves.toBeUndefined();
+  });
+});
+
+describe("logEvent", () => {
+  const line = { service: "api", stream: "stdout" as const, timestamp: new Date() };
+
+  it("should write a service's output to its log, unless it was read from there", async () => {
+    await initLogDir(workspaceDir);
+
+    logEvent(workspaceDir, { kind: "output", line: { ...line, text: "new" } });
+    logEvent(workspaceDir, { kind: "output", line: { ...line, text: "old", isLogged: true } });
+    await flushLogs();
+
+    const content = await readFile(join(logDir(workspaceDir), "api.log"), "utf-8");
+    expect(content).toMatch(/^\[.+\] new\n$/);
+  });
+
+  it("should write the output of hooks to one log of their own", async () => {
+    await initLogDir(workspaceDir);
+
+    const output = { stream: "stdout" as const, text: "from a hook" };
+    logEvent(workspaceDir, { kind: "hook", hook: "api", output });
+    await flushLogs();
+
+    const content = await readFile(join(logDir(workspaceDir), "hooks.log"), "utf-8");
+    expect(content).toContain("from a hook");
   });
 });

@@ -293,6 +293,10 @@ function fakeServiceDeps(
       processes[serviceName] = { command, env };
       runningProcesses.push(serviceName);
       let isRunning = true;
+      const exited =
+        serviceName in exitCodes
+          ? Promise.resolve(exitCodes[serviceName])
+          : new Promise<number | null>(() => {});
       return {
         serviceName,
         // lo1 signals the pid it saved in state.json, so a made-up one could hit a real process.
@@ -300,10 +304,8 @@ function fakeServiceDeps(
         get running() {
           return isRunning;
         },
-        exitPromise:
-          serviceName in exitCodes
-            ? Promise.resolve(exitCodes[serviceName])
-            : new Promise<number | null>(() => {}),
+        exitPromise: exited,
+        commandExited: exited,
         stop: async () => {
           if (!isRunning) return 0;
           isRunning = false;

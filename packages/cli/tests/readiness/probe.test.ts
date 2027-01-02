@@ -96,6 +96,29 @@ describe("waitForReady", () => {
     ).rejects.toThrow(ReadinessProbeError);
   });
 
+  it("should end the wait between attempts as soon as it's aborted", async () => {
+    const controller = new AbortController();
+    const fetch = mockFetch([new Error("ECONNREFUSED")]);
+    const start = performance.now();
+
+    setTimeout(() => controller.abort(), 20);
+    const waiting = waitForReady(
+      { url: "http://x/health", serviceName: "api", intervalMs: 3000, signal: controller.signal },
+      fetch,
+    );
+
+    await expect(waiting).rejects.toThrow("aborted");
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it("should say where the service's output is when it times out", async () => {
+    const options = { url: "http://x/health", serviceName: "api", timeoutMs: 10, intervalMs: 5 };
+
+    await expect(waitForReady(options, mockFetch([status(503)]))).rejects.toThrow(
+      /timed out after 10ms .*Run lo1 logs api to see its output/,
+    );
+  });
+
   it("non-2xx responses (400, 500) trigger retry", async () => {
     const fetch = mockFetch([status(400), status(500), ok()]);
 

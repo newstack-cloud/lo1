@@ -23,7 +23,8 @@ import { executeHook as defaultExecuteHook } from "../hooks/executor";
 import { buildServiceEnv as defaultBuildServiceEnv, findLeftOut } from "../discovery/registry";
 import { waitForReady as defaultWaitForReady } from "../readiness/probe";
 import { readComposeHelpers } from "../compose/generate";
-import { logDir } from "../logs/writer";
+import { getLogSize, readLinesSince } from "../logs/recent";
+import { logDir, buildLogsHint } from "../logs/writer";
 
 const debug = createLog("orchestrator");
 
@@ -114,10 +115,17 @@ type Runner = "process" | "compose";
 /** What a service's process and hooks get, and what they mustn't get from lo1's environment. */
 type Variables = { env: Record<string, string>; omit: string[] };
 
-/** A started service, plus how lo1 learns it exited when it waits on that (init tasks). */
+/** How many lines of a service's log to show when it fails before it's ready. */
+const SHOWN_LOG_LINES = 20;
+
+/** A started service, plus what lo1 needs to wait for it and to explain a failure. */
 type StartedRunner = {
   handle: ServiceHandle;
   exited?: Promise<number | null>;
+  /** When the command itself ended, whatever it left running. */
+  commandExited?: Promise<number | null>;
+  /** Shows the end of the service's log, if its output isn't already being shown. */
+  showOutput?: () => Promise<void>;
   /** Waits for containers to be running, or for an init task's to finish. */
   waitForContainers?: () => Promise<void>;
   /** Stops the containers, which the handle's `stop` leaves to `composeDown`. */
@@ -246,8 +254,17 @@ async function waitUntilReady(
   deps: StartServiceDeps,
 ): Promise<void> {
   await started.waitForContainers?.();
-  if (options.serviceConfig.initTask) await waitForInitTask(started, options);
-  else await waitForReadiness(options, deps);
+  try {
+    if (options.serviceConfig.initTask) {
+      await waitForInitTask(started, options);
+    } else {
+      await waitForReadiness(started, options, deps);
+    }
+  } catch (err) {
+    // Not being able to read the log mustn't hide why the service failed.
+    if (!options.signal?.aborted) await started.showOutput?.().catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -261,9 +278,17 @@ async function waitForInitTask(started: StartedRunner, options: StartServiceOpti
   const code = await raceAbort(started.exited, options.signal);
   if (code === "aborted") throw new ServiceStartError("Startup aborted");
   if (code !== 0) {
-    const reason = code === null ? "failed to run" : `exited with code ${code}`;
-    throw new ServiceStartError(`Init task "${options.serviceName}" ${reason}`);
+    const { serviceName } = options;
+    const reason = describeExit(code);
+    throw new ServiceStartError(
+      `Init task "${serviceName}" ${reason}. ${buildLogsHint(serviceName)}`,
+    );
   }
+}
+
+/** There's no code when the command couldn't run, or when a signal ended it. */
+function describeExit(code: number | null): string {
+  return code === null ? "couldn't run or was killed" : `exited with code ${code}`;
 }
 
 export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
@@ -290,14 +315,39 @@ export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
+/** Waits for the readiness probe to succeed, unless the service's process fails first. */
 async function waitForReadiness(
-  options: StartServiceOptions,
+  { commandExited }: StartedRunner,
+  { serviceName, serviceConfig, signal }: StartServiceOptions,
   deps: StartServiceDeps,
 ): Promise<void> {
-  const url = options.serviceConfig.readinessProbe;
+  const url = serviceConfig.readinessProbe;
   if (!url) return;
 
-  await deps.waitForReady({ url, serviceName: options.serviceName, signal: options.signal });
+  const probe = new AbortController();
+  const signals = signal ? [signal, probe.signal] : [probe.signal];
+  const ready = deps.waitForReady({ url, serviceName, signal: AbortSignal.any(signals) });
+  try {
+    await Promise.race(
+      commandExited ? [ready, rejectOnFailure(serviceName, commandExited)] : [ready],
+    );
+  } finally {
+    probe.abort();
+  }
+}
+
+/**
+ * Rejects if the process fails, and otherwise never settles. Exiting with code 0 isn't a failure:
+ * some commands start a server in the background and then finish.
+ */
+function rejectOnFailure(serviceName: string, exited: Promise<number | null>): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    void exited.then((code) => {
+      if (code === 0) return;
+      const message = `Service "${serviceName}" ${describeExit(code)} before it was ready`;
+      reject(new ServiceStartError(`${message}. ${buildLogsHint(serviceName)}`));
+    });
+  });
 }
 
 function startWithProcess(
@@ -311,15 +361,18 @@ function startWithProcess(
     throw new ServiceStartError(`Service "${serviceName}" is in dev mode but has no command`);
   }
 
+  const logFile = options.detached
+    ? join(logDir(options.workspaceDir), `${serviceName}.log`)
+    : undefined;
+  const logStart = logFile ? getLogSize(logFile) : 0;
+
   const handle = deps.startProcess({
     serviceName,
     command: serviceConfig.command,
     cwd: resolve(options.workspaceDir, serviceConfig.path),
     ...variables,
     onOutput: options.onOutput,
-    logFile: options.detached
-      ? join(logDir(options.workspaceDir), `${serviceName}.log`)
-      : undefined,
+    logFile,
   });
 
   return {
@@ -336,7 +389,20 @@ function startWithProcess(
       detach: () => handle.detach(),
     },
     exited: handle.exitPromise,
+    commandExited: handle.commandExited,
+    showOutput: logFile ? () => showLog(logFile, logStart, options) : undefined,
   };
+}
+
+/** Shows the last lines that a service has written to its log since it started. */
+async function showLog(
+  file: string,
+  start: number,
+  { serviceName: service, onOutput }: StartServiceOptions,
+): Promise<void> {
+  for (const text of await readLinesSince(file, start, SHOWN_LOG_LINES)) {
+    onOutput?.({ service, stream: "stdout", text, timestamp: new Date(), isLogged: true });
+  }
 }
 
 /** What a service is called in Compose: one name, or one for each container of a plan. */

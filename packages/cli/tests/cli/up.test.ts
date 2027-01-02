@@ -9,6 +9,7 @@ import type { Plugin, ServiceConfig, WorkspaceConfig } from "@lo1/sdk";
 import {
   buildReadyJson,
   formatReadySummary,
+  isHidden,
   recordedHandle,
   shutDownOnSignals,
   startWatching,
@@ -91,6 +92,27 @@ describe("formatReadySummary", () => {
 
   it("should tell a foreground run how to stop", () => {
     expect(formatReadySummary(result, "/ws", false)).toContain("  Press Ctrl+C to stop\n");
+  });
+});
+
+describe("isHidden", () => {
+  const output = (service: string, isLogged = false): OrchestratorEvent => ({
+    kind: "output",
+    line: { service, stream: "stdout", text: "hi", timestamp: new Date(), isLogged },
+  });
+
+  it("should show services' output only until the workspace is ready", () => {
+    expect(isHidden(output("api"), false)).toBe(false);
+    expect(isHidden(output("api"), true)).toBe(true);
+  });
+
+  it("should hide the proxy's output, but not what a service that failed wrote to its log", () => {
+    expect(isHidden(output("lo1-shop-proxy"), false)).toBe(true);
+    expect(isHidden(output("auth-proxy", true), false)).toBe(false);
+  });
+
+  it("should never hide other events", () => {
+    expect(isHidden({ kind: "phase", phase: "Ready" }, true)).toBe(false);
   });
 });
 

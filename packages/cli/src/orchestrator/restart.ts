@@ -175,7 +175,7 @@ export async function restartService(
   const beforeStarting = () => stopCurrent(name, current, ownCtx, composeYaml);
   if (!planned) await beforeStarting();
 
-  let hasStarted = false;
+  let started: ServiceHandle | undefined;
   try {
     const handle = await ctx.deps.startService({
       serviceName: name,
@@ -191,12 +191,12 @@ export async function restartService(
       detached: ctx.detached,
       recreate: true,
       signal: ctx.signal,
-      onStarted: async (started) => {
+      onStarted: async (newInstance) => {
         // Others get the new plan's outputs now that something runs with them. A built-in
         // service's container keeps the environment that `lo1 up` wrote, even when it restarts.
         if (planned) ctx.registry.plans.set(name, planned);
-        await ctx.onStarted?.(started);
-        hasStarted = true;
+        await ctx.onStarted?.(newInstance);
+        started = newInstance;
       },
       onOutput: (line) => ctx.emit({ kind: "output", line }),
       onHookOutput: (output) => ctx.emit({ kind: "hook", hook: name, output }),
@@ -205,7 +205,7 @@ export async function restartService(
     ctx.emit({ kind: "service", service: name, status });
     return handle;
   } catch (err) {
-    if (!hasStarted || serviceConfig.initTask) throw err;
+    if (!started?.running || serviceConfig.initTask) throw err;
     const message = err instanceof Error ? err.message : String(err);
     throw new RestartError(`${message}\nlo1 has left the new instance of "${name}" as it is`);
   }
