@@ -68,6 +68,14 @@ const parametersSchema = z.record(
   },
 );
 
+const adminerSchema = z.strictObject(
+  { hostPort: z.number().int().min(1).max(65535).default(8081) },
+  {
+    error: ({ code }) =>
+      code === "invalid_type" ? "Expected true, false or { hostPort: <port> }" : undefined,
+  },
+);
+
 /** A service's `plugin` settings in `lo1.yaml`. */
 export const settingsSchema = z
   .strictObject({
@@ -86,6 +94,8 @@ export const settingsSchema = z
     extensions: z.array(lineSchema).default([]),
     /** Postgres's own settings, as in `postgresql.conf`. */
     parameters: parametersSchema.default({}),
+    /** Whether to run Adminer, and its port on the user's machine. */
+    adminer: z.preprocess(expandSwitch, adminerSchema.optional()),
   })
   .refine(({ version, image }) => version === undefined || image === undefined, {
     error: "Set version or image, not both: the image decides the version",
@@ -94,5 +104,11 @@ export const settingsSchema = z
     image,
     ...rest,
   }));
+
+/** Reads `true` as an object with the defaults, and `false` as if it wasn't set. */
+function expandSwitch(value: unknown): unknown {
+  if (value === true) return {};
+  return value === false ? undefined : value;
+}
 
 export type Settings = z.output<typeof settingsSchema>;

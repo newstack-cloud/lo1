@@ -138,15 +138,16 @@ function isFree(port: number): Promise<boolean> {
 
 describe("Postgres in a real container", () => {
   beforeAll(async () => {
-    for (const image of ["postgres:16", "postgres:18"]) {
+    for (const image of ["postgres:16", "postgres:18", "adminer:5"]) {
       const { code } = await run("docker", ["image", "inspect", image]);
       if (code !== 0) succeed(await run("docker", ["pull", image], { timeout: PULL_TIMEOUT_MS }));
     }
   });
 
-  it("should give a service the database it asks for, with its extensions", () =>
+  it("should give a service the database it asks for, with its extensions, and run Adminer", () =>
     inWorkspace(async ({ up }) => {
       const settings = {
+        adminer: { hostPort: await findFreePort() },
         databases: ["shop", "audit"],
         extensions: ["earthdistance"],
         user: "app",
@@ -159,6 +160,11 @@ describe("Postgres in a real container", () => {
       // earthdistance needs cube.
       expect(output).toContain("[reader] audit has cube");
       expect(output).toContain("[reader] audit has earthdistance");
+
+      const [link] = output.match(/http:\S+pgsql=\S+/) ?? [];
+      const page = await (await fetch(link!)).text();
+      expect(page).toContain('<option value="pgsql" selected>');
+      expect(page).toContain('id="username" autofocus value="app"');
     }));
 
   it("should keep data when stopped, and add a database that's listed later", () =>

@@ -1,4 +1,5 @@
 import type { ContainerDef, Mount, PluginService, ServicePlan, Viewpoint } from "@lo1/sdk";
+import { buildAdminerUrl, planAdminer } from "./adminer";
 import { DEFAULT_DATABASE, findDatabases, psqlCommand } from "./databases";
 import type { Settings } from "./settings";
 import { START_SCRIPT } from "./start-script";
@@ -29,11 +30,13 @@ export function planPostgres(service: PluginService<Settings>): ServicePlan {
   };
   const url = (from: Viewpoint) => database && urlOf(from, database);
 
+  const adminer = planAdminer(config);
+
   return {
     run: {
       kind: "containers",
-      containers: { main: planContainer(service) },
-      ports: { main: { port: PORT, hostPort } },
+      containers: { main: planContainer(service), ...adminer.containers },
+      ports: { main: { port: PORT, hostPort }, ...adminer.ports },
     },
     scheme: "postgresql",
     outputs: (from) => ({
@@ -44,6 +47,7 @@ export function planPostgres(service: PluginService<Settings>): ServicePlan {
       password,
       database,
       ...Object.fromEntries(databases.map((name) => [`urls.${name}`, urlOf(from, name)])),
+      ...(config.adminer && { adminerUrl: buildAdminerUrl(service, from, database) }),
     }),
     dependentEnv: (from) => ({ DATABASE_URL: url(from) }),
   };
