@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.0](https://github.com/newstack-cloud/lo1/compare/sdk/v0.5.1...sdk/v0.6.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk:** `ServiceConfig["plugin"]` can now be a string, the path of a settings module, so code that reads it as an object has to check for one first. Existing `lo1.yaml` files don't need to change.
+* contributeCompose, configureContainer, provisionInfra, seedData and watchForChanges are removed from Plugin, with their types. Return `api: 1` and a plan() function instead, use prepare() to provision and seed, and use watch() to restart on changes. A plugin no longer has a name; its type is the key it is declared under in lo1.yaml.
+
+### Features
+
+* let a plugin plan a service's `scheme` and in-memory mounts ([0168d6a](https://github.com/newstack-cloud/lo1/commit/0168d6a08b6cc2f7af39e88e790e76c7a39683da))
+* replace the plugin API with one that describes what a service runs ([2ae9b44](https://github.com/newstack-cloud/lo1/commit/2ae9b443f8dfbfe608bd55fc58d0053df3f79d60))
+* **sdk:** add `exposeToNetwork` to the proxy's and services' settings ([919aa87](https://github.com/newstack-cloud/lo1/commit/919aa87efcba1eb4a20a5bab853ab1b99645ddf9))
+* **sdk:** add an optional `scheme` to services ([6c7e950](https://github.com/newstack-cloud/lo1/commit/6c7e950dce9255eb4f1182eeb0a00f6cc8fe97fe))
+* **sdk:** let a service leave out its path and keep its plugin settings in a file ([99ecdfc](https://github.com/newstack-cloud/lo1/commit/99ecdfc0110349b5159a1f8b191fd81db6dd71de))
+
+
+### Dependencies
+
+* update npm dependencies ([#63](https://github.com/newstack-cloud/lo1/issues/63)) ([bc60b44](https://github.com/newstack-cloud/lo1/commit/bc60b44e092ca6f6228995fbaead7e4264b8e04d))
+
 ## [0.5.1](https://github.com/newstack-cloud/lo1/compare/sdk/v0.5.0...sdk/v0.5.1) (2026-11-18)
 
 
