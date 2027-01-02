@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -119,12 +119,20 @@ function succeed({ output, code }: Result): string {
   return output;
 }
 
-function findFreePort(): Promise<number> {
+/**
+ * Picks a port below the range that the system chooses from. It could give one from that range to
+ * another program before lo1 uses it.
+ */
+async function findFreePort(): Promise<number> {
+  const port = randomInt(20_000, 30_000);
+  return (await isFree(port)) ? port : findFreePort();
+}
+
+function isFree(port: number): Promise<boolean> {
   return new Promise((done) => {
-    const server = createServer().listen(0, () => {
-      const { port } = server.address() as AddressInfo;
-      server.close(() => done(port));
-    });
+    const server = createServer()
+      .once("error", () => done(false))
+      .listen(port, () => server.close(() => done(true)));
   });
 }
 
