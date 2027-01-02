@@ -14,10 +14,5 @@
     "max-lines-per-function": {
       "count": 1
     }
-  },
-  "packages/cli/src/runner/process.ts": {
-    "max-lines-per-function": {
-      "count": 1
-    }
   }
 }

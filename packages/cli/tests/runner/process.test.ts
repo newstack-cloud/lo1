@@ -96,6 +96,23 @@ describe("startProcess", () => {
     expect(handle.running).toBe(false);
   });
 
+  it("should pass on what a command writes to stderr as well as to stdout", async () => {
+    const outputs: OutputLine[] = [];
+    const handle = startProcess({
+      serviceName: "web",
+      command: "echo listening && echo deprecated >&2",
+      cwd: tmpdir(),
+      env: {},
+      onOutput: (line) => outputs.push(line),
+    });
+
+    await handle.exitPromise;
+
+    // The two streams can arrive in either order.
+    const received = outputs.map(({ stream, text }) => `${stream}: ${text.trim()}`).toSorted();
+    expect(received).toEqual(["stderr: deprecated", "stdout: listening"]);
+  });
+
   it("should call onOutput with OutputLine including service name and timestamp", async () => {
     const spawnFn = makeSpawnFn(0, "hello world", 5);
     const outputs: OutputLine[] = [];
