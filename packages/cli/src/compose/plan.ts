@@ -1,5 +1,13 @@
 import { mapValues } from "../records";
-import type { ContainerDef, ContainerPort, ContainerRun, Mount, ServicePlan } from "@lo1/sdk";
+import type {
+  ContainerDef,
+  ContainerPort,
+  ContainerRun,
+  Mount,
+  ServiceConfig,
+  ServicePlan,
+} from "@lo1/sdk";
+import { publishPorts } from "./publish";
 
 /** Each planned service's plan, by service name. */
 export type ServicePlans = Map<string, ServicePlan>;
@@ -85,6 +93,7 @@ export function processEnvOf(plan?: Pick<ServicePlan, "run">): Record<string, st
 export function toComposeServices(
   service: string,
   { containers, ports = {} }: ContainerRun,
+  { exposeToNetwork }: Pick<ServiceConfig, "exposeToNetwork"> = {},
 ): { services: Record<string, PlannedComposeService>; volumes: string[] } {
   const services: Record<string, PlannedComposeService> = {};
   const volumes = new Set<string>();
@@ -94,12 +103,14 @@ export function toComposeServices(
     for (const mount of mounts) {
       if (isVolumeMount(mount)) volumes.add(volumeName(service, mount.volume));
     }
-    const published = Object.values(ports).filter(({ container = "main" }) => container === key);
+    const published = Object.values(ports)
+      .filter(({ container = "main" }) => container === key)
+      .map(withHostPort);
 
     services[containerName(service, key)] = {
       ...fields,
       ...(dependencies && { depends_on: renameKeys(dependencies, service) }),
-      ...(published.length > 0 && { ports: published.map(publishPort) }),
+      ...(published.length > 0 && { ports: publishPorts(published, { exposeToNetwork }) }),
       ...(mounts.length > 0 && { volumes: mounts.map((mount) => toComposeMount(service, mount)) }),
     };
   }
@@ -110,11 +121,6 @@ export function toComposeServices(
 /** A planned port, with the host port it's published on when the plan doesn't say. */
 export function withHostPort({ port, hostPort = port }: ContainerPort) {
   return { port, hostPort };
-}
-
-function publishPort(planned: ContainerPort): string {
-  const { port, hostPort } = withHostPort(planned);
-  return `${hostPort}:${port}`;
 }
 
 // A plugin can also set the fields that its kind of mount doesn't use to `undefined`.

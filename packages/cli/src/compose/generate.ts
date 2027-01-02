@@ -22,6 +22,7 @@ import {
   type PlannedComposeService,
   type ServicePlans,
 } from "./plan";
+import { publishPorts } from "./publish";
 
 const debug = createLog("compose");
 
@@ -222,7 +223,7 @@ function addContainerServices(
     };
 
     const address = serviceAddress(name, service, {});
-    if (address) svc.ports = [`${address.hostPort}:${address.port}`];
+    if (address) svc.ports = publishPorts([address], service);
 
     const extraHosts = hostGatewayEntries();
     if (extraHosts) svc.extra_hosts = extraHosts;
@@ -258,7 +259,7 @@ function addPlannedServices(
           fillReferences(registry, text, "container", options),
         ),
     });
-    const { services, volumes } = toComposeServices(name, run);
+    const { services, volumes } = toComposeServices(name, run, config.services[name]);
     services[name].environment = envFor(name, config.services[name], plannedEnvOf(plan));
 
     for (const [containerName, container] of Object.entries(services)) {
@@ -277,20 +278,15 @@ function addPlannedServices(
 }
 
 function addProxyService(doc: ComposeDocument, config: WorkspaceConfig): void {
-  const proxyPort = config.proxy?.port ?? 80;
-  const tlsEnabled = config.proxy?.tls?.enabled === true;
-  const tlsPort = config.proxy?.tls?.port ?? 443;
-
-  const ports = [`${proxyPort}:80`];
-  if (tlsEnabled) {
-    ports.push(`${tlsPort}:443`);
-  }
+  const { port: proxyPort = 80, tls, exposeToNetwork } = config.proxy ?? {};
+  const ports = [{ port: 80, hostPort: proxyPort }];
+  if (tls?.enabled) ports.push({ port: 443, hostPort: tls.port ?? 443 });
 
   const proxyContainerName = `${projectId(config.name)}-proxy`;
   const proxySvc: ComposeDocService = {
     container_name: proxyContainerName,
     image: "caddy:2-alpine",
-    ports,
+    ports: publishPorts(ports, { exposeToNetwork }),
     volumes: [".lo1/Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"],
     restart: "unless-stopped",
     networks: [networkId(config.name)],
