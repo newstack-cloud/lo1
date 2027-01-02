@@ -2,8 +2,8 @@ import { beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { connect, createServer } from "node:net";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 /**
@@ -26,8 +26,13 @@ type Query = { url: string; sql: string };
 
 type Workspace = {
   name: string;
-  /** Starts Postgres with these settings, and a service that runs `query` if there is one. */
-  up: (settings: object, query?: Query) => Promise<string>;
+  /** Postgres's port on this machine. */
+  hostPort: number;
+  /**
+   * Starts Postgres with these settings, and a service that runs `query` if there is one.
+   * `service` is for what `lo1.yaml` sets outside the plugin's settings.
+   */
+  up: (settings: object, query?: Query, service?: object) => Promise<string>;
   /** The same, for settings that lo1 should fail with. */
   failToStart: (settings: object) => Promise<string>;
   down: (...args: string[]) => Promise<string>;
@@ -39,8 +44,8 @@ async function inWorkspace(test: (workspace: Workspace) => Promise<void>): Promi
   const name = `lo1test-${randomUUID().slice(0, 8)}`;
   const hostPort = await findFreePort();
   const lo1 = (...args: string[]) => run("node", [LO1, ...args], { cwd: dir });
-  const start = async (settings: object, query?: Query) => {
-    await writeWorkspace(dir, { name, hostPort, settings, query });
+  const start = async (settings: object, query?: Query, service?: object) => {
+    await writeWorkspace(dir, { name, hostPort, settings, query, service });
     return lo1("up", "--detach");
   };
   const down = async (...args: string[]) => succeed(await lo1("down", ...args));
@@ -48,7 +53,8 @@ async function inWorkspace(test: (workspace: Workspace) => Promise<void>): Promi
   try {
     await test({
       name,
-      up: async (settings, query) => succeed(await start(settings, query)),
+      hostPort,
+      up: async (...options) => succeed(await start(...options)),
       failToStart: async (settings) => {
         const { output, code } = await start(settings);
         if (code === 0) throw new Error(`lo1 up should have failed. It printed:\n${output}`);
@@ -63,11 +69,17 @@ async function inWorkspace(test: (workspace: Workspace) => Promise<void>): Promi
   }
 }
 
-type WorkspaceOptions = { name: string; hostPort: number; settings: object; query?: Query };
+type WorkspaceOptions = {
+  name: string;
+  hostPort: number;
+  settings: object;
+  query?: Query;
+  service?: object;
+};
 
 async function writeWorkspace(
   dir: string,
-  { name, hostPort, settings, query }: WorkspaceOptions,
+  { name, hostPort, settings, query, service }: WorkspaceOptions,
 ): Promise<void> {
   const reader = {
     image: "postgres:18",
@@ -81,7 +93,7 @@ async function writeWorkspace(
     proxy: { enabled: false },
     plugins: { postgres: PLUGIN },
     services: {
-      db: { type: "postgres", path: ".", hostPort, plugin: settings },
+      db: { type: "postgres", path: ".", hostPort, plugin: settings, ...service },
       ...(query && {
         reader: {
           type: "service",
@@ -136,6 +148,27 @@ function isFree(port: number): Promise<boolean> {
   });
 }
 
+/** The address that other machines on the network use for this one, if it's on a network. */
+function findNetworkAddress(): string | undefined {
+  const addresses = Object.values(networkInterfaces()).flatMap((found = []) => found);
+  return addresses.find(({ internal, family }) => !internal && family === "IPv4")?.address;
+}
+
+function canConnect(host: string, port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const socket = connect({ host, port, timeout: 5000 });
+    const finish = (connected: boolean) => {
+      socket.destroy();
+      done(connected);
+    };
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+    socket.once("timeout", () => finish(false));
+  });
+}
+
+const networkAddress = findNetworkAddress();
+
 describe("Postgres in a real container", () => {
   beforeAll(async () => {
     for (const image of ["postgres:16", "postgres:18", "adminer:5"]) {
@@ -144,8 +177,8 @@ describe("Postgres in a real container", () => {
     }
   });
 
-  it("should give a service the database it asks for, with its extensions, and run Adminer", () =>
-    inWorkspace(async ({ up }) => {
+  it("should give a service the database it asks for, with its extensions, and run Adminer on this machine only", () =>
+    inWorkspace(async ({ name, up }) => {
       const settings = {
         adminer: { hostPort: await findFreePort() },
         databases: ["shop", "audit"],
@@ -165,7 +198,27 @@ describe("Postgres in a real container", () => {
       const page = await (await fetch(link!)).text();
       expect(page).toContain('<option value="pgsql" selected>');
       expect(page).toContain('id="username" autofocus value="app"');
+
+      const listContainers = ["ps", "--filter", `name=${name}`, "--format", "{{.Ports}}"];
+      const ports = succeed(await run("docker", listContainers));
+      expect(ports).toContain("127.0.0.1:");
+      expect(ports).not.toMatch(/(0\.0\.0\.0|\[::\]):/);
     }));
+
+  it.skipIf(!networkAddress)(
+    "should only accept connections from the network when it has exposeToNetwork",
+    () =>
+      inWorkspace(async ({ hostPort, up, down }) => {
+        await up({});
+        expect(await canConnect("localhost", hostPort)).toBe(true);
+        expect(await canConnect(networkAddress!, hostPort)).toBe(false);
+        await down();
+
+        await up({}, undefined, { exposeToNetwork: true });
+        expect(await canConnect("localhost", hostPort)).toBe(true);
+        expect(await canConnect(networkAddress!, hostPort)).toBe(true);
+      }),
+  );
 
   it("should keep data when stopped, and add a database that's listed later", () =>
     inWorkspace(async ({ up, down }) => {
